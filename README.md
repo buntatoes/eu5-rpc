@@ -105,6 +105,8 @@ zig build package
 
 ## License & Disclaimer
 
-Licensed under the **GNU General Public License v3.0 ([GPL-3.0](LICENSE))** (`SPDX-License-Identifier: GPL-3.0-only`) by **Buntato**.
+Source code is licensed under the **GNU General Public License v3.0 ([GPL-3.0](LICENSE))** (`SPDX-License-Identifier: GPL-3.0-only`) by **buntatoes / Buntato**.
+
+**Name & Logo:** The **EU5 RPC** project name and custom application logo/icon artwork (`assets/icon.png`) are **Copyright (c) 2026 buntatoes. All rights reserved.**
 
 Not affiliated with, endorsed by, or connected to Paradox Interactive AB. **Europa Universalis V** and all related names and trademarks are the property of **Paradox Interactive AB**.
