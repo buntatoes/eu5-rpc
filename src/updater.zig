@@ -24,6 +24,9 @@ const win = if (builtin.os.tag == .windows) struct {
     const ERROR_SUCCESS: i32 = 0;
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const INFINITE: u32 = 0xFFFFFFFF;
+    const SOL_SOCKET: c_int = 0xFFFF;
+    const SO_SNDTIMEO: c_int = 0x1005;
+    const SO_RCVTIMEO: c_int = 0x1006;
 
     const STARTUPINFOW = extern struct {
         cb: u32,
@@ -78,9 +81,23 @@ const win = if (builtin.os.tag == .windows) struct {
         phkResult: *HKEY,
     ) callconv(.winapi) i32;
     extern "advapi32" fn RegCloseKey(hKey: HKEY) callconv(.winapi) i32;
+    extern "ws2_32" fn setsockopt(
+        s: std.Io.net.Socket.Handle,
+        level: c_int,
+        optname: c_int,
+        optval: [*]const u8,
+        optlen: c_int,
+    ) callconv(.winapi) c_int;
 } else struct {};
 
 const posix = if (builtin.os.tag != .windows) struct {
+    const SOL_SOCKET: c_int = 1;
+    const SO_RCVTIMEO: c_int = 20;
+    const SO_SNDTIMEO: c_int = 21;
+    const TimeVal = extern struct {
+        tv_sec: i64,
+        tv_usec: i64,
+    };
     const DIR = anyopaque;
     const Dirent = extern struct {
         d_ino: u64,
@@ -102,6 +119,7 @@ const posix = if (builtin.os.tag != .windows) struct {
     extern "c" fn fork() c_int;
     extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
     extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
+    extern "c" fn setsockopt(fd: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: u32) c_int;
     extern "c" fn _exit(status: c_int) noreturn;
 } else struct {};
 
@@ -120,7 +138,12 @@ pub const SemVer = struct {
         const maj_s = it.next() orelse return null;
         const maj = std.fmt.parseInt(u32, maj_s, 10) catch return null;
         const min = if (it.next()) |ms| (std.fmt.parseInt(u32, ms, 10) catch return null) else 0;
-        const pat = if (it.next()) |ps| (std.fmt.parseInt(u32, ps, 10) catch return null) else 0;
+        const pat = if (it.next()) |ps| blk: {
+            var end: usize = 0;
+            while (end < ps.len and ps[end] >= '0' and ps[end] <= '9') : (end += 1) {}
+            if (end == 0) return null;
+            break :blk std.fmt.parseInt(u32, ps[0..end], 10) catch return null;
+        } else 0;
         return .{ .major = maj, .minor = min, .patch = pat };
     }
 
@@ -375,33 +398,115 @@ fn removeDirRecursivePosix(dir_z: [:0]const u8) void {
     _ = posix.rmdir(dir_z.ptr);
 }
 
-fn httpGetAlloc(alloc: std.mem.Allocator, io: std.Io, url: []const u8, max_bytes: usize) ![]u8 {
+pub const HTTP_TIMEOUT_MS: u32 = 15_000;
+
+fn applySocketTimeouts(conn: ?*std.http.Client.Connection, timeout_ms: u32) void {
+    const c = conn orelse return;
+    const handle = c.stream_reader.stream.socket.handle;
+    if (builtin.os.tag == .windows) {
+        var ms: u32 = timeout_ms;
+        const bytes: [*]const u8 = @ptrCast(&ms);
+        _ = win.setsockopt(handle, win.SOL_SOCKET, win.SO_RCVTIMEO, bytes, @sizeOf(u32));
+        _ = win.setsockopt(handle, win.SOL_SOCKET, win.SO_SNDTIMEO, bytes, @sizeOf(u32));
+    } else {
+        var tv = posix.TimeVal{
+            .tv_sec = @intCast(timeout_ms / 1000),
+            .tv_usec = @intCast((timeout_ms % 1000) * 1000),
+        };
+        _ = posix.setsockopt(handle, posix.SOL_SOCKET, posix.SO_RCVTIMEO, @ptrCast(&tv), @sizeOf(posix.TimeVal));
+        _ = posix.setsockopt(handle, posix.SOL_SOCKET, posix.SO_SNDTIMEO, @ptrCast(&tv), @sizeOf(posix.TimeVal));
+    }
+}
+
+fn httpGetAlloc(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    url: []const u8,
+    max_bytes: usize,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) ![]u8 {
+    if (cancel_flag) |cf| {
+        if (cf.load(.acquire)) return error.Canceled;
+    }
+
     var client = std.http.Client{
         .allocator = alloc,
         .io = io,
     };
     defer client.deinit();
 
-    var body = std.Io.Writer.Allocating.init(alloc);
-    errdefer body.deinit();
-
-    const res = try client.fetch(.{
-        .location = .{ .url = url },
-        .response_writer = &body.writer,
+    const uri = try std.Uri.parse(url);
+    var req = try client.request(.GET, uri, .{
+        .redirect_behavior = @enumFromInt(5),
+        .keep_alive = false,
+        .headers = .{
+            .user_agent = .{ .override = "eu5-rpc/" ++ root.VERSION },
+        },
         .extra_headers = &.{
-            .{ .name = "User-Agent", .value = "eu5-rpc/" ++ root.VERSION },
             .{ .name = "Accept", .value = "application/vnd.github+json" },
         },
     });
-    if (res.status != .ok) return error.HttpError;
+    defer req.deinit();
+
+    applySocketTimeouts(req.connection, HTTP_TIMEOUT_MS);
+    try req.sendBodiless();
+
+    const redirect_buffer = try alloc.alloc(u8, 8 * 1024);
+    defer alloc.free(redirect_buffer);
+
+    var response = try req.receiveHead(redirect_buffer);
+    applySocketTimeouts(req.connection, HTTP_TIMEOUT_MS);
+
+    if (response.head.status != .ok) return error.HttpError;
+    if (response.head.content_length) |cl| {
+        if (cl == 0 or cl > max_bytes) return error.InvalidResponseSize;
+    }
+
+    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => try alloc.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try alloc.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return error.UnsupportedCompressionMethod,
+    };
+    defer if (decompress_buffer.len > 0) alloc.free(decompress_buffer);
+
+    var transfer_buffer: [4096]u8 = undefined;
+    var decompress: std.http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+
+    var body = std.Io.Writer.Allocating.init(alloc);
+    errdefer body.deinit();
+
+    while (true) {
+        if (cancel_flag) |cf| {
+            if (cf.load(.acquire)) return error.Canceled;
+        }
+        const remaining = (max_bytes + 1) - body.written().len;
+        const step_limit = @min(remaining, 64 * 1024);
+        _ = reader.stream(&body.writer, .limited(step_limit)) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+            else => return err,
+        };
+        if (body.written().len > max_bytes) return error.InvalidResponseSize;
+    }
+
     if (body.written().len == 0 or body.written().len > max_bytes) return error.InvalidResponseSize;
     return try body.toOwnedSlice();
 }
 
 /// Checks GitHub's latest release and detects whether an update or Ruby-to-Zig migration is needed.
 pub fn checkForUpdate(alloc: std.mem.Allocator, io: std.Io) CheckResult {
+    return checkForUpdateCancelable(alloc, io, null);
+}
+
+pub fn checkForUpdateCancelable(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) CheckResult {
     const legacy_ruby = detectLegacyRubyInstall();
-    const raw_json = httpGetAlloc(alloc, io, GITHUB_LATEST_API_URL, 512 * 1024) catch {
+    const raw_json = httpGetAlloc(alloc, io, GITHUB_LATEST_API_URL, 512 * 1024, cancel_flag) catch {
         return .{ .status = .check_failed, .legacy_ruby_detected = legacy_ruby };
     };
     defer alloc.free(raw_json);
@@ -505,12 +610,29 @@ pub fn extractLinuxBinaryFromTarGz(alloc: std.mem.Allocator, gz_bytes: []const u
     return error.BinaryNotFound;
 }
 
+/// Returns true only if `link_path` is a distinct path from `self_path` so self-update never creates a self-symlink.
+pub fn shouldUpdateBinSymlink(self_path: []const u8, link_path: []const u8) bool {
+    const a = std.mem.trimEnd(u8, self_path, "/");
+    const b = std.mem.trimEnd(u8, link_path, "/");
+    if (a.len == 0 or b.len == 0) return false;
+    return !std.mem.eql(u8, a, b);
+}
+
 /// Downloads and installs the release update for the current OS without relaunching yet.
 /// Call `relaunchAfterUpdate()` after releasing the single-instance lock so the new process starts cleanly.
 pub fn installUpdate(alloc: std.mem.Allocator, io: std.Io, release: *const ReleaseInfo) bool {
+    return installUpdateCancelable(alloc, io, release, null);
+}
+
+pub fn installUpdateCancelable(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    release: *const ReleaseInfo,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) bool {
     if (builtin.os.tag == .windows) {
         const url = release.winAssetUrl() orelse return false;
-        const installer_bytes = httpGetAlloc(alloc, io, url, 32 * 1024 * 1024) catch return false;
+        const installer_bytes = httpGetAlloc(alloc, io, url, 32 * 1024 * 1024, cancel_flag) catch return false;
         defer alloc.free(installer_bytes);
 
         // Sanity check PE header ("MZ")
@@ -577,7 +699,7 @@ pub fn installUpdate(alloc: std.mem.Allocator, io: std.Io, release: *const Relea
         return true;
     } else {
         const url = release.linuxAssetUrl() orelse return false;
-        const gz_bytes = httpGetAlloc(alloc, io, url, 32 * 1024 * 1024) catch return false;
+        const gz_bytes = httpGetAlloc(alloc, io, url, 32 * 1024 * 1024, cancel_flag) catch return false;
         defer alloc.free(gz_bytes);
 
         const elf_bytes = extractLinuxBinaryFromTarGz(alloc, gz_bytes) catch return false;
@@ -603,18 +725,31 @@ pub fn installUpdate(alloc: std.mem.Allocator, io: std.Io, release: *const Relea
             return false;
         }
 
-        // Clean up any legacy Ruby installation in ~/.local/share/eu5-rpc and ensure symlink points to Zig binary
+        // Clean up any legacy Ruby installation in XDG_DATA_HOME and ~/.local/share/eu5-rpc,
+        // and update ~/.local/bin/eu5-rpc symlink only when it is distinct from the running binary.
+        var xdg_buf: [512]u8 = undefined;
+        if (eu5_files.getEnvUtf8("XDG_DATA_HOME", &xdg_buf)) |xdg| {
+            const xd = std.mem.trimEnd(u8, xdg, "/");
+            if (xd.len > 0) {
+                var xdg_app_buf: [600]u8 = undefined;
+                if (root.bufPrintZ(&xdg_app_buf, "{s}/eu5-rpc", .{xd})) |xdg_app_dir| {
+                    cleanupLegacyRubyLinux(xdg_app_dir);
+                } else |_| {}
+            }
+        }
         var env_buf: [512]u8 = undefined;
         if (eu5_files.getEnvUtf8("HOME", &env_buf)) |home| {
             const h = std.mem.trimEnd(u8, home, "/");
             var app_buf: [600]u8 = undefined;
             if (root.bufPrintZ(&app_buf, "{s}/.local/share/eu5-rpc", .{h})) |app_dir| {
                 cleanupLegacyRubyLinux(app_dir);
-                var link_buf: [600]u8 = undefined;
-                if (root.bufPrintZ(&link_buf, "{s}/.local/bin/eu5-rpc", .{h})) |link_path| {
+            } else |_| {}
+            var link_buf: [600]u8 = undefined;
+            if (root.bufPrintZ(&link_buf, "{s}/.local/bin/eu5-rpc", .{h})) |link_path| {
+                if (shouldUpdateBinSymlink(self_path, link_path)) {
                     _ = posix.unlink(link_path.ptr);
                     _ = posix.symlink(@ptrCast(&self_buf), link_path.ptr);
-                } else |_| {}
+                }
             } else |_| {}
         }
         return true;
@@ -759,4 +894,10 @@ test "extractLinuxBinaryFromTarGz extracts valid ELF payload in pure Zig" {
     const extracted = try extractLinuxBinaryFromTarGz(std.testing.allocator, writer.buffered());
     defer std.testing.allocator.free(extracted);
     try std.testing.expectEqualStrings(fake_elf, extracted);
+}
+
+test "shouldUpdateBinSymlink refuses to overwrite binary installed directly at link path" {
+    try std.testing.expect(!shouldUpdateBinSymlink("/opt/u/.local/bin/eu5-rpc", "/opt/u/.local/bin/eu5-rpc"));
+    try std.testing.expect(!shouldUpdateBinSymlink("/opt/u/.local/bin/eu5-rpc/", "/opt/u/.local/bin/eu5-rpc"));
+    try std.testing.expect(shouldUpdateBinSymlink("/opt/u/.local/share/eu5-rpc/eu5-rpc", "/opt/u/.local/bin/eu5-rpc"));
 }

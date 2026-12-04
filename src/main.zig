@@ -349,12 +349,13 @@ fn runBackgroundUpdateCheck(args: UpdateTaskArgs) void {
     defer g_update_in_progress.store(false, .release);
     if (g_stop.load(.acquire)) return;
 
-    const res = eu5.updater.checkForUpdate(args.alloc, args.io);
+    const res = eu5.updater.checkForUpdateCancelable(args.alloc, args.io, &g_stop);
     if (g_stop.load(.acquire)) return;
 
     switch (res.status) {
         .update_available, .migrating_from_ruby => {
             if (res.release) |rel| {
+                if (g_stop.load(.acquire)) return;
                 var msg_buf: [200]u8 = undefined;
                 const msg = if (res.legacy_ruby_detected)
                     std.fmt.bufPrint(&msg_buf, "Migrating legacy Ruby install to Zig {s}...", .{rel.tagName()}) catch "Updating EU5 RPC..."
@@ -362,10 +363,12 @@ fn runBackgroundUpdateCheck(args: UpdateTaskArgs) void {
                     std.fmt.bufPrint(&msg_buf, "Updating EU5 RPC to {s}...", .{rel.tagName()}) catch "Updating EU5 RPC...";
                 args.tray.notify("EU5 RPC Update", msg);
 
-                if (eu5.updater.installUpdate(args.alloc, args.io, &rel)) {
-                    g_relaunch_after_update.store(true, .release);
-                    g_stop.store(true, .release);
-                } else {
+                if (eu5.updater.installUpdateCancelable(args.alloc, args.io, &rel, &g_stop)) {
+                    if (!g_stop.load(.acquire)) {
+                        g_relaunch_after_update.store(true, .release);
+                        g_stop.store(true, .release);
+                    }
+                } else if (!g_stop.load(.acquire)) {
                     var fail_buf: [220]u8 = undefined;
                     const fail_msg = std.fmt.bufPrint(&fail_buf, "Update {s} available at {s}", .{
                         rel.tagName(),
@@ -376,14 +379,14 @@ fn runBackgroundUpdateCheck(args: UpdateTaskArgs) void {
             }
         },
         .up_to_date => {
-            if (args.notify_up_to_date) {
+            if (args.notify_up_to_date and !g_stop.load(.acquire)) {
                 var msg_buf: [128]u8 = undefined;
                 const msg = std.fmt.bufPrint(&msg_buf, "EU5 RPC v{s} is up to date.", .{eu5.VERSION}) catch "EU5 RPC is up to date.";
                 args.tray.notify("EU5 RPC", msg);
             }
         },
         .check_failed => {
-            if (args.notify_up_to_date) {
+            if (args.notify_up_to_date and !g_stop.load(.acquire)) {
                 args.tray.notify("EU5 RPC Update", "Could not reach GitHub Releases. Try again later.");
             }
         },
@@ -392,24 +395,24 @@ fn runBackgroundUpdateCheck(args: UpdateTaskArgs) void {
 }
 
 fn triggerBackgroundUpdate(
-    thread_slot: *?std.Thread,
+    future_slot: *?std.Io.Future(void),
     alloc: std.mem.Allocator,
     io: std.Io,
     tray: *eu5.tray.Tray,
     notify_up_to_date: bool,
 ) void {
     if (g_update_in_progress.swap(true, .acq_rel)) return;
-    if (thread_slot.*) |prev| {
-        prev.join();
-        thread_slot.* = null;
+    if (future_slot.*) |*prev| {
+        prev.await(io);
+        future_slot.* = null;
     }
-    if (std.Thread.spawn(.{}, runBackgroundUpdateCheck, .{UpdateTaskArgs{
+    if (io.concurrent(runBackgroundUpdateCheck, .{UpdateTaskArgs{
         .alloc = alloc,
         .io = io,
         .tray = tray,
         .notify_up_to_date = notify_up_to_date,
-    }})) |th| {
-        thread_slot.* = th;
+    }})) |fut| {
+        future_slot.* = fut;
     } else |_| {
         g_update_in_progress.store(false, .release);
     }
@@ -623,13 +626,13 @@ pub fn main(init: std.process.Init) !void {
     }
     defer tray.stopAndJoin();
 
-    // Track background update thread so it is joined before `tray` / allocator teardown
-    var update_thread: ?std.Thread = null;
-    defer if (update_thread) |th| th.join();
+    // Track background update task so it is canceled and joined cleanly before `tray` / allocator teardown
+    var update_future: ?std.Io.Future(void) = null;
+    defer if (update_future) |*fut| fut.cancel(init.io);
 
     // Non-blocking startup auto-update & legacy Ruby -> Zig migration check
     if (cfg.general.auto_update and !no_update) {
-        triggerBackgroundUpdate(&update_thread, init.gpa, init.io, &tray, false);
+        triggerBackgroundUpdate(&update_future, init.gpa, init.io, &tray, false);
     }
 
     if (launch_with_command and game_command.len > 0) {
@@ -683,13 +686,15 @@ pub fn main(init: std.process.Init) !void {
             },
             .check_update => {
                 log.info("[tray] Checking GitHub Releases for updates...", .{});
-                triggerBackgroundUpdate(&update_thread, init.gpa, init.io, &tray, true);
+                triggerBackgroundUpdate(&update_future, init.gpa, init.io, &tray, true);
             },
             .open_config => {
                 eu5.tray.openConfigFolder(data_dir);
             },
             .quit_all => {
                 log.info("[tray] Quit selected - closing Europa Universalis V and EU5 RPC...", .{});
+                g_relaunch_after_update.store(false, .release);
+                g_stop.store(true, .release);
                 steam_rp.disconnect();
                 if (discord.connected) discord.clearActivity();
                 eu5.process.closeEu5();
@@ -737,7 +742,10 @@ pub fn main(init: std.process.Init) !void {
             discord.clearActivity();
             has_pushed = false;
             game_was_running = false;
-            if (cfg.general.exit_when_game_closes and !keep_open) return;
+            if (cfg.general.exit_when_game_closes and !keep_open) {
+                g_stop.store(true, .release);
+                return;
+            }
         }
 
         // Keep tray tooltip & status header synced with current game state
