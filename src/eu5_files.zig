@@ -831,11 +831,20 @@ pub fn findEu5UserDataDir(override: ?[]const u8, buf: []u8) ?[]const u8 {
             }
         }
 
-        // 2. Explicit Proton / Wine environment overrides
+        // 2. Explicit Proton / Wine / Pisco-Vodka environment overrides
         if (getEnvUtf8("STEAM_COMPAT_DATA_PATH", &env_buf)) |compat_raw| {
             const compat = std.mem.trimEnd(u8, compat_raw, "/");
             if (compat.len > 0) {
                 if (bufPrintZ(&cand_buf, "{s}/pfx", .{compat})) |pfx| {
+                    considerWinePrefixUsers(&best, pfx, linux_user);
+                } else |_| {}
+            }
+        }
+        if (getEnvUtf8("VODKAPREFIX", &env_buf)) |vp_raw| {
+            const vp = std.mem.trimEnd(u8, vp_raw, "/");
+            if (vp.len > 0) {
+                considerWinePrefixUsers(&best, vp, linux_user);
+                if (bufPrintZ(&cand_buf, "{s}/pfx", .{vp})) |pfx| {
                     considerWinePrefixUsers(&best, pfx, linux_user);
                 } else |_| {}
             }
@@ -943,6 +952,43 @@ fn searchSteamRootForGameInstall(steam_root: []const u8, out_buf: []u8) ?[]const
     return null;
 }
 
+/// Experimental: checks standard Steam `compatibilitytools.d` locations for a Pisco compatibility tool installation.
+pub fn findPiscoCompatToolDir(out_buf: []u8) ?[]const u8 {
+    if (builtin.os.tag == .windows) return null;
+    var home_buf: [512]u8 = undefined;
+    const home = getEnvUtf8("HOME", &home_buf);
+
+    const tool_names = [_][]const u8{
+        "pisco-unstable",
+        "Pisco-unstable",
+        "pisco",
+        "Pisco",
+    };
+
+    if (home) |h| {
+        const home_trimmed = std.mem.trimEnd(u8, h, "/");
+        const base_rels = [_][]const u8{
+            ".local/share/Steam/compatibilitytools.d",
+            ".steam/root/compatibilitytools.d",
+            ".steam/steam/compatibilitytools.d",
+            ".var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d",
+            ".var/app/com.valvesoftware.Steam/.steam/root/compatibilitytools.d",
+        };
+        for (base_rels) |rel| {
+            for (tool_names) |tn| {
+                const cand = bufPrintZ(out_buf, "{s}/{s}/{s}", .{ home_trimmed, rel, tn }) catch continue;
+                if (dirExists(cand.ptr)) return cand;
+            }
+        }
+    }
+
+    for (tool_names) |tn| {
+        const cand = bufPrintZ(out_buf, "/usr/share/steam/compatibilitytools.d/{s}", .{tn}) catch continue;
+        if (dirExists(cand.ptr)) return cand;
+    }
+    return null;
+}
+
 /// Locates the installed Europa Universalis V directory across Steam libraries for CountryLookup.
 pub fn findEu5GameInstallDir(out_buf: []u8) ?[]const u8 {
     if (builtin.os.tag == .windows) {
@@ -1044,6 +1090,41 @@ pub fn launchEu5ViaSteam() void {
     }
 }
 
+/// Appends a single argument quoted per Microsoft CommandLineToArgvW rules.
+pub fn appendWindowsQuotedArg(alloc: std.mem.Allocator, out: *std.ArrayList(u8), arg: []const u8) !void {
+    if (out.items.len > 0) try out.append(alloc, ' ');
+    const needs_quote = arg.len == 0 or std.mem.indexOfAny(u8, arg, " \t\n\x0b\"") != null;
+    if (!needs_quote) {
+        try out.appendSlice(alloc, arg);
+        return;
+    }
+    try out.append(alloc, '"');
+    var i: usize = 0;
+    while (i < arg.len) {
+        var backslashes: usize = 0;
+        while (i < arg.len and arg[i] == '\\') {
+            backslashes += 1;
+            i += 1;
+        }
+        if (i == arg.len) {
+            var k: usize = 0;
+            while (k < backslashes * 2) : (k += 1) try out.append(alloc, '\\');
+            break;
+        } else if (arg[i] == '"') {
+            var k: usize = 0;
+            while (k < backslashes * 2 + 1) : (k += 1) try out.append(alloc, '\\');
+            try out.append(alloc, '"');
+            i += 1;
+        } else {
+            var k: usize = 0;
+            while (k < backslashes) : (k += 1) try out.append(alloc, '\\');
+            try out.append(alloc, arg[i]);
+            i += 1;
+        }
+    }
+    try out.append(alloc, '"');
+}
+
 /// Spawns a custom game command (used by `--launch-with-command -- <cmd>`).
 pub fn spawnCustomCommand(alloc: std.mem.Allocator, cmd_args: []const [:0]const u8, wait_for_exit: bool) void {
     if (cmd_args.len == 0) return;
@@ -1051,15 +1132,8 @@ pub fn spawnCustomCommand(alloc: std.mem.Allocator, cmd_args: []const [:0]const 
         var cmd_line = std.ArrayList(u8).empty;
         defer cmd_line.deinit(alloc);
 
-        for (cmd_args, 0..) |arg, idx| {
-            if (idx > 0) cmd_line.append(alloc, ' ') catch return;
-            const needs_quote = arg.len == 0 or std.mem.indexOfAny(u8, arg, " \t\"") != null;
-            if (needs_quote) cmd_line.append(alloc, '"') catch return;
-            for (arg) |ch| {
-                if (ch == '"') cmd_line.append(alloc, '\\') catch return;
-                cmd_line.append(alloc, ch) catch return;
-            }
-            if (needs_quote) cmd_line.append(alloc, '"') catch return;
+        for (cmd_args) |arg| {
+            appendWindowsQuotedArg(alloc, &cmd_line, arg) catch return;
         }
 
         const cmd_w = alloc.alloc(u16, cmd_line.items.len * 2 + 2) catch return;
@@ -1154,4 +1228,20 @@ test "prioritizes existing Proton user data directory across multiple Steam libr
     var out: [512]u8 = undefined;
     const picked = pickBestProtonUserDataDir(&libs, &out).?;
     try std.testing.expectEqualStrings(proton_docs, picked);
+}
+
+test "appendWindowsQuotedArg follows CommandLineToArgvW backslash and quote rules" {
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(std.testing.allocator);
+
+    try appendWindowsQuotedArg(std.testing.allocator, &out, "eu5.exe");
+    try appendWindowsQuotedArg(std.testing.allocator, &out, "C:\\Games\\EU5\\");
+    try appendWindowsQuotedArg(std.testing.allocator, &out, "C:\\Program Files\\EU5\\");
+    try appendWindowsQuotedArg(std.testing.allocator, &out, "say \"hello\"");
+    try appendWindowsQuotedArg(std.testing.allocator, &out, "");
+
+    try std.testing.expectEqualStrings(
+        "eu5.exe C:\\Games\\EU5\\ \"C:\\Program Files\\EU5\\\\\" \"say \\\"hello\\\"\" \"\"",
+        out.items,
+    );
 }

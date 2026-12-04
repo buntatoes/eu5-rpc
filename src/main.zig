@@ -9,6 +9,7 @@ extern "c" fn time(tloc: ?*i64) i64;
 const win = if (builtin.os.tag == .windows) struct {
     const HANDLE = ?*anyopaque;
     const ERROR_ALREADY_EXISTS: u32 = 183;
+    const CtrlHandlerFn = *const fn (u32) callconv(.winapi) i32;
     extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
     extern "kernel32" fn CreateMutexA(
         lpMutexAttributes: ?*anyopaque,
@@ -17,12 +18,14 @@ const win = if (builtin.os.tag == .windows) struct {
     ) callconv(.winapi) HANDLE;
     extern "kernel32" fn GetLastError() callconv(.winapi) u32;
     extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) i32;
+    extern "kernel32" fn SetConsoleCtrlHandler(handler: ?CtrlHandlerFn, add: i32) callconv(.winapi) i32;
 } else struct {};
 
 const posix = if (builtin.os.tag != .windows) struct {
     const FILE = anyopaque;
     const O_CREAT: c_int = 0o100;
     const O_RDWR: c_int = 2;
+    const O_CLOEXEC: c_int = 0o2000000;
     const F_SETLK: c_int = 6;
     const F_WRLCK: i16 = 1;
     const SEEK_SET: i16 = 0;
@@ -61,9 +64,15 @@ const posix = if (builtin.os.tag != .windows) struct {
 
 var g_stop = std.atomic.Value(bool).init(false);
 var g_update_in_progress = std.atomic.Value(bool).init(false);
+var g_relaunch_after_update = std.atomic.Value(bool).init(false);
 
 fn handleStopSignal(_: c_int) callconv(.c) void {
     g_stop.store(true, .release);
+}
+
+fn handleWinCtrl(_: u32) callconv(.winapi) i32 {
+    g_stop.store(true, .release);
+    return 1;
 }
 
 fn sleepMs(ms: u32, tray: *eu5.tray.Tray) void {
@@ -87,38 +96,57 @@ fn sleepMs(ms: u32, tray: *eu5.tray.Tray) void {
     }
 }
 
-fn acquireSingleInstance() bool {
-    if (builtin.os.tag == .windows) {
-        const mtx = win.CreateMutexA(null, 1, "Local\\Eu5RpcZigSingleInstance");
-        if (mtx == null) return false;
-        if (win.GetLastError() == win.ERROR_ALREADY_EXISTS) {
-            _ = win.CloseHandle(mtx);
-            return false;
-        }
-        return true;
-    } else {
-        var lock_buf: [256]u8 = undefined;
-        const lock_path = blk: {
-            if (posix.getenv("XDG_RUNTIME_DIR")) |rt_ptr| {
-                const rt = std.mem.trimEnd(u8, std.mem.span(rt_ptr), "/");
-                if (rt.len > 0) {
-                    if (eu5.bufPrintZ(&lock_buf, "{s}/eu5-rpc.lock", .{rt})) |p| break :blk p else |_| {}
-                }
+const SingleInstanceLock = struct {
+    win_mutex: if (builtin.os.tag == .windows) win.HANDLE else void = if (builtin.os.tag == .windows) null else {},
+    posix_fd: if (builtin.os.tag != .windows) c_int else void = if (builtin.os.tag != .windows) -1 else {},
+
+    fn acquire() ?SingleInstanceLock {
+        if (builtin.os.tag == .windows) {
+            const mtx = win.CreateMutexA(null, 1, "Local\\Eu5RpcZigSingleInstance");
+            if (mtx == null) return null;
+            if (win.GetLastError() == win.ERROR_ALREADY_EXISTS) {
+                _ = win.CloseHandle(mtx);
+                return null;
             }
-            break :blk eu5.bufPrintZ(&lock_buf, "/tmp/eu5-rpc-{d}.lock", .{posix.getuid()}) catch "/tmp/eu5-rpc.lock";
-        };
-        const fd = posix.open(lock_path.ptr, posix.O_CREAT | posix.O_RDWR, @as(c_uint, 0o600));
-        if (fd < 0) return true;
-        var fl = std.mem.zeroes(posix.Flock);
-        fl.l_type = posix.F_WRLCK;
-        fl.l_whence = posix.SEEK_SET;
-        if (posix.fcntl(fd, posix.F_SETLK, &fl) < 0) {
-            _ = posix.close(fd);
-            return false;
+            return .{ .win_mutex = mtx };
+        } else {
+            var lock_buf: [256]u8 = undefined;
+            const lock_path = blk: {
+                if (posix.getenv("XDG_RUNTIME_DIR")) |rt_ptr| {
+                    const rt = std.mem.trimEnd(u8, std.mem.span(rt_ptr), "/");
+                    if (rt.len > 0) {
+                        if (eu5.bufPrintZ(&lock_buf, "{s}/eu5-rpc.lock", .{rt})) |p| break :blk p else |_| {}
+                    }
+                }
+                break :blk eu5.bufPrintZ(&lock_buf, "/tmp/eu5-rpc-{d}.lock", .{posix.getuid()}) catch "/tmp/eu5-rpc.lock";
+            };
+            const fd = posix.open(lock_path.ptr, posix.O_CREAT | posix.O_RDWR | posix.O_CLOEXEC, @as(c_uint, 0o600));
+            if (fd < 0) return .{ .posix_fd = -1 };
+            var fl = std.mem.zeroes(posix.Flock);
+            fl.l_type = posix.F_WRLCK;
+            fl.l_whence = posix.SEEK_SET;
+            if (posix.fcntl(fd, posix.F_SETLK, &fl) < 0) {
+                _ = posix.close(fd);
+                return null;
+            }
+            return .{ .posix_fd = fd };
         }
-        return true;
     }
-}
+
+    fn release(self: *SingleInstanceLock) void {
+        if (builtin.os.tag == .windows) {
+            if (self.win_mutex != null) {
+                _ = win.CloseHandle(self.win_mutex);
+                self.win_mutex = null;
+            }
+        } else {
+            if (self.posix_fd >= 0) {
+                _ = posix.close(self.posix_fd);
+                self.posix_fd = -1;
+            }
+        }
+    }
+};
 
 fn writeFileLinux(path_z: [*:0]const u8, data: []const u8) bool {
     if (builtin.os.tag == .windows) return false;
@@ -319,8 +347,11 @@ const UpdateTaskArgs = struct {
 
 fn runBackgroundUpdateCheck(args: UpdateTaskArgs) void {
     defer g_update_in_progress.store(false, .release);
+    if (g_stop.load(.acquire)) return;
 
     const res = eu5.updater.checkForUpdate(args.alloc, args.io);
+    if (g_stop.load(.acquire)) return;
+
     switch (res.status) {
         .update_available, .migrating_from_ruby => {
             if (res.release) |rel| {
@@ -331,7 +362,8 @@ fn runBackgroundUpdateCheck(args: UpdateTaskArgs) void {
                     std.fmt.bufPrint(&msg_buf, "Updating EU5 RPC to {s}...", .{rel.tagName()}) catch "Updating EU5 RPC...";
                 args.tray.notify("EU5 RPC Update", msg);
 
-                if (eu5.updater.applyUpdate(args.alloc, args.io, &rel)) {
+                if (eu5.updater.installUpdate(args.alloc, args.io, &rel)) {
+                    g_relaunch_after_update.store(true, .release);
                     g_stop.store(true, .release);
                 } else {
                     var fail_buf: [220]u8 = undefined;
@@ -359,15 +391,25 @@ fn runBackgroundUpdateCheck(args: UpdateTaskArgs) void {
     }
 }
 
-fn triggerBackgroundUpdate(alloc: std.mem.Allocator, io: std.Io, tray: *eu5.tray.Tray, notify_up_to_date: bool) void {
+fn triggerBackgroundUpdate(
+    thread_slot: *?std.Thread,
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    tray: *eu5.tray.Tray,
+    notify_up_to_date: bool,
+) void {
     if (g_update_in_progress.swap(true, .acq_rel)) return;
+    if (thread_slot.*) |prev| {
+        prev.join();
+        thread_slot.* = null;
+    }
     if (std.Thread.spawn(.{}, runBackgroundUpdateCheck, .{UpdateTaskArgs{
         .alloc = alloc,
         .io = io,
         .tray = tray,
         .notify_up_to_date = notify_up_to_date,
     }})) |th| {
-        th.detach();
+        thread_slot.* = th;
     } else |_| {
         g_update_in_progress.store(false, .release);
     }
@@ -545,23 +587,30 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    // Acquire single-instance lock BEFORE opening/truncating logs/eu5-rpc.log
+    var instance_lock = SingleInstanceLock.acquire() orelse {
+        if (launch_with_command and game_command.len > 0) {
+            eu5.eu5_files.spawnCustomCommand(arena, game_command, true);
+        } else if (!no_launch and cfg.general.launch_game_on_start and !eu5.process.eu5Running()) {
+            eu5.eu5_files.launchEu5ViaSteam();
+        }
+        return;
+    };
+    defer {
+        instance_lock.release();
+        if (g_relaunch_after_update.load(.acquire)) {
+            eu5.updater.relaunchAfterUpdate();
+        }
+    }
+
     var log = eu5.logger.Logger{};
     log.init(data_dir);
     defer log.close();
     log.info("[config] Loaded from {s}", .{cfg_path});
 
-    if (!acquireSingleInstance()) {
-        if (launch_with_command and game_command.len > 0) {
-            eu5.eu5_files.spawnCustomCommand(arena, game_command, true);
-        } else if (!no_launch and cfg.general.launch_game_on_start and !eu5.process.eu5Running()) {
-            eu5.eu5_files.launchEu5ViaSteam();
-        } else {
-            log.info("[eu5-rpc] Another instance is already running. Exiting.", .{});
-        }
-        return;
-    }
-
-    if (builtin.os.tag != .windows) {
+    if (builtin.os.tag == .windows) {
+        _ = win.SetConsoleCtrlHandler(handleWinCtrl, 1);
+    } else {
         _ = posix.signal(posix.SIGINT, @intFromPtr(&handleStopSignal));
         _ = posix.signal(posix.SIGTERM, @intFromPtr(&handleStopSignal));
         _ = posix.signal(posix.SIGPIPE, posix.SIG_IGN);
@@ -574,9 +623,13 @@ pub fn main(init: std.process.Init) !void {
     }
     defer tray.stopAndJoin();
 
+    // Track background update thread so it is joined before `tray` / allocator teardown
+    var update_thread: ?std.Thread = null;
+    defer if (update_thread) |th| th.join();
+
     // Non-blocking startup auto-update & legacy Ruby -> Zig migration check
     if (cfg.general.auto_update and !no_update) {
-        triggerBackgroundUpdate(init.gpa, init.io, &tray, false);
+        triggerBackgroundUpdate(&update_thread, init.gpa, init.io, &tray, false);
     }
 
     if (launch_with_command and game_command.len > 0) {
@@ -630,7 +683,7 @@ pub fn main(init: std.process.Init) !void {
             },
             .check_update => {
                 log.info("[tray] Checking GitHub Releases for updates...", .{});
-                triggerBackgroundUpdate(init.gpa, init.io, &tray, true);
+                triggerBackgroundUpdate(&update_thread, init.gpa, init.io, &tray, true);
             },
             .open_config => {
                 eu5.tray.openConfigFolder(data_dir);
@@ -650,7 +703,11 @@ pub fn main(init: std.process.Init) !void {
         if (running) {
             if (!game_was_running) {
                 game_was_running = true;
-                log.info("[process] Europa Universalis V detected (eu5.exe)", .{});
+                if (eu5.process.eu5RunningViaPisco()) {
+                    log.info("[process] Europa Universalis V detected via Pisco/Vodka (experimental support)", .{});
+                } else {
+                    log.info("[process] Europa Universalis V detected (eu5.exe)", .{});
+                }
                 if (state.phase == .not_running) {
                     state.enterLoading();
                 }

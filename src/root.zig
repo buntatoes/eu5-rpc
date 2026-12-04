@@ -15,7 +15,7 @@ pub const discord_ipc = @import("discord_ipc.zig");
 pub const updater = @import("updater.zig");
 pub const tray = @import("tray.zig");
 
-pub const VERSION = "4.1.0";
+pub const VERSION = "4.1.1-unstable";
 // Official public Discord detectable-application ID for Europa Universalis V (not user-specific).
 pub const DEFAULT_DISCORD_APP_ID = "1435327845051400292";
 pub const EU5_STEAM_APP_ID = "3450310";

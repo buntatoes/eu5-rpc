@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// 100% Pure Zig Windows GUI Installer & Uninstaller for EU5 RPC (v4.1.0).
+// 100% Pure Zig Windows GUI Installer & Uninstaller for EU5 RPC (v4.1.1-unstable).
 // - Extracts embedded native eu5-rpc.exe, icons, LICENSE, and README.md to %LOCALAPPDATA%\EU5-RPC
 // - Cleans up legacy Ruby files (lib/, bin/) and Eu5RpcRuby uninstall entry on upgrade (preserving config.toml)
 // - Creates Desktop ("EU5 RPC.lnk") and Start Menu shortcuts using Win32 COM IShellLinkW
@@ -25,6 +25,13 @@ const GENERIC_WRITE: u32 = 0x40000000;
 const CREATE_ALWAYS: u32 = 2;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_SHARING_VIOLATION: u32 = 32;
+const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x4;
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+const DETACHED_PROCESS: u32 = 0x00000008;
+const SHCNE_ASSOCCHANGED: i32 = 0x08000000;
+const SHCNF_IDLIST: u32 = 0x0000;
 
 const KEY_WRITE: u32 = 0x20006;
 const REG_SZ: u32 = 1;
@@ -87,6 +94,34 @@ const WIN32_FIND_DATAW = extern struct {
     cAlternateFileName: [14]u16,
 };
 
+const STARTUPINFOW = extern struct {
+    cb: u32,
+    lpReserved: ?[*:0]u16,
+    lpDesktop: ?[*:0]u16,
+    lpTitle: ?[*:0]u16,
+    dwX: u32,
+    dwY: u32,
+    dwXSize: u32,
+    dwYSize: u32,
+    dwXCountChars: u32,
+    dwYCountChars: u32,
+    dwFillAttribute: u32,
+    dwFlags: u32,
+    wShowWindow: u16,
+    cbReserved2: u16,
+    lpReserved2: ?*u8,
+    hStdInput: HANDLE,
+    hStdOutput: HANDLE,
+    hStdError: HANDLE,
+};
+
+const PROCESS_INFORMATION = extern struct {
+    hProcess: HANDLE,
+    hThread: HANDLE,
+    dwProcessId: u32,
+    dwThreadId: u32,
+};
+
 extern "kernel32" fn CreateDirectoryW(lpPathName: [*:0]const u16, lpSecurityAttributes: ?*anyopaque) callconv(.winapi) i32;
 extern "kernel32" fn RemoveDirectoryW(lpPathName: [*:0]const u16) callconv(.winapi) i32;
 extern "kernel32" fn CreateFileW(
@@ -107,9 +142,25 @@ extern "kernel32" fn WriteFile(
 ) callconv(.winapi) i32;
 extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) i32;
 extern "kernel32" fn DeleteFileW(lpFileName: [*:0]const u16) callconv(.winapi) i32;
+extern "kernel32" fn MoveFileExW(lpExistingFileName: [*:0]const u16, lpNewFileName: ?[*:0]const u16, dwFlags: u32) callconv(.winapi) i32;
 extern "kernel32" fn SetFileAttributesW(lpFileName: [*:0]const u16, dwFileAttributes: u32) callconv(.winapi) i32;
 extern "kernel32" fn CopyFileW(lpExistingFileName: [*:0]const u16, lpNewFileName: [*:0]const u16, bFailIfExists: i32) callconv(.winapi) i32;
 extern "kernel32" fn GetModuleFileNameW(hModule: ?*anyopaque, lpFilename: [*]u16, nSize: u32) callconv(.winapi) u32;
+extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
+extern "kernel32" fn ExitProcess(uExitCode: u32) callconv(.winapi) noreturn;
+extern "kernel32" fn CreateProcessW(
+    lpApplicationName: ?[*:0]const u16,
+    lpCommandLine: ?[*:0]u16,
+    lpProcessAttributes: ?*anyopaque,
+    lpThreadAttributes: ?*anyopaque,
+    bInheritHandles: i32,
+    dwCreationFlags: u32,
+    lpEnvironment: ?*anyopaque,
+    lpCurrentDirectory: ?[*:0]const u16,
+    lpStartupInfo: *STARTUPINFOW,
+    lpProcessInformation: *PROCESS_INFORMATION,
+) callconv(.winapi) i32;
 extern "kernel32" fn FindFirstFileW(lpFileName: [*:0]const u16, lpFindFileData: *WIN32_FIND_DATAW) callconv(.winapi) HANDLE;
 extern "kernel32" fn FindNextFileW(hFindFile: HANDLE, lpFindFileData: *WIN32_FIND_DATAW) callconv(.winapi) i32;
 extern "kernel32" fn FindClose(hFindFile: HANDLE) callconv(.winapi) i32;
@@ -117,6 +168,7 @@ extern "kernel32" fn FindClose(hFindFile: HANDLE) callconv(.winapi) i32;
 extern "user32" fn MessageBoxW(hWnd: ?*anyopaque, lpText: [*:0]const u16, lpCaption: [*:0]const u16, uType: u32) callconv(.winapi) i32;
 
 extern "shell32" fn SHGetFolderPathW(hwnd: ?*anyopaque, csidl: i32, hToken: HANDLE, dwFlags: u32, pszPath: [*]u16) callconv(.winapi) i32;
+extern "shell32" fn SHChangeNotify(wEventId: i32, uFlags: u32, dwItem1: ?*anyopaque, dwItem2: ?*anyopaque) callconv(.winapi) void;
 
 extern "ole32" fn CoInitializeEx(pvReserved: ?*anyopaque, dwCoInit: u32) callconv(.winapi) i32;
 extern "ole32" fn CoUninitialize() callconv(.winapi) void;
@@ -151,7 +203,7 @@ extern "advapi32" fn RegCloseKey(hKey: HKEY) callconv(.winapi) i32;
 extern "advapi32" fn RegDeleteTreeW(hKey: HKEY, lpSubKey: ?[*:0]const u16) callconv(.winapi) i32;
 
 const APP_DISPLAY_NAME = std.unicode.utf8ToUtf16LeStringLiteral("EU5 RPC (Europa Universalis V)");
-const APP_VERSION = std.unicode.utf8ToUtf16LeStringLiteral("4.1.0");
+const APP_VERSION = std.unicode.utf8ToUtf16LeStringLiteral("4.1.1-unstable");
 const APP_PUBLISHER = std.unicode.utf8ToUtf16LeStringLiteral("Buntato");
 const UNINSTALL_REG_KEY = std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Eu5RpcZig");
 const LEGACY_UNINSTALL_REG_KEY = std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Eu5RpcRuby");
@@ -175,8 +227,59 @@ fn concatW(out: []u16, parts: []const []const u16) [:0]u16 {
     return out[0..pos :0];
 }
 
+fn wideLowerAscii(c: u16) u16 {
+    return if (c >= 'A' and c <= 'Z') c + 32 else c;
+}
+
+fn wideEqlIgnoreCase(a: []const u16, b: []const u16) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (wideLowerAscii(ca) != wideLowerAscii(cb)) return false;
+    }
+    return true;
+}
+
+fn widePathIsInsideDir(file_path: []const u16, dir_path: []const u16) bool {
+    var dir_len = dir_path.len;
+    while (dir_len > 0 and (dir_path[dir_len - 1] == '\\' or dir_path[dir_len - 1] == '/')) {
+        dir_len -= 1;
+    }
+    if (dir_len == 0 or file_path.len <= dir_len) return false;
+    if (!wideEqlIgnoreCase(file_path[0..dir_len], dir_path[0..dir_len])) return false;
+    return file_path[dir_len] == '\\' or file_path[dir_len] == '/';
+}
+
+fn scheduleSelfCleanup(self_path: [:0]const u16, install_dir: [:0]const u16) void {
+    _ = MoveFileExW(self_path.ptr, null, MOVEFILE_DELAY_UNTIL_REBOOT);
+    _ = MoveFileExW(install_dir.ptr, null, MOVEFILE_DELAY_UNTIL_REBOOT);
+
+    var cmd_buf: [1400]u16 = undefined;
+    const cmd = concatW(&cmd_buf, &.{
+        std.unicode.utf8ToUtf16LeStringLiteral("cmd.exe /c ping -n 2 127.0.0.1 >nul & del /f /q \""),
+        self_path,
+        std.unicode.utf8ToUtf16LeStringLiteral("\" >nul 2>&1 & rmdir \""),
+        install_dir,
+        std.unicode.utf8ToUtf16LeStringLiteral("\" >nul 2>&1"),
+    });
+    var si = std.mem.zeroes(STARTUPINFOW);
+    si.cb = @sizeOf(STARTUPINFOW);
+    var pi = std.mem.zeroes(PROCESS_INFORMATION);
+    if (CreateProcessW(null, cmd.ptr, null, null, 0, CREATE_NO_WINDOW | DETACHED_PROCESS, null, null, &si, &pi) != 0) {
+        _ = CloseHandle(pi.hProcess);
+        _ = CloseHandle(pi.hThread);
+    }
+}
+
 fn writeFileW(path: [*:0]const u16, data: []const u8) bool {
-    const h = CreateFileW(path, GENERIC_WRITE, 0, null, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null);
+    var h: HANDLE = INVALID_HANDLE_VALUE;
+    var attempt: u32 = 0;
+    while (attempt < 25) : (attempt += 1) {
+        h = CreateFileW(path, GENERIC_WRITE, 0, null, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null);
+        if (h != INVALID_HANDLE_VALUE) break;
+        const err = GetLastError();
+        if (err != ERROR_SHARING_VIOLATION and err != ERROR_ACCESS_DENIED) break;
+        Sleep(200);
+    }
     if (h == INVALID_HANDLE_VALUE) return false;
     defer _ = CloseHandle(h);
 
@@ -339,6 +442,7 @@ fn doUninstall(silent: bool) void {
     _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_REG_KEY);
     _ = RegDeleteTreeW(HKEY_CURRENT_USER, LEGACY_UNINSTALL_REG_KEY);
     removeDirRecursive(install_dir);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, null, null);
 
     if (!silent) {
         _ = MessageBoxW(
@@ -348,9 +452,19 @@ fn doUninstall(silent: bool) void {
             MB_ICONINFORMATION | MB_OK,
         );
     }
+
+    var self_path: [400]u16 = std.mem.zeroes([400]u16);
+    const self_n = GetModuleFileNameW(null, &self_path, 399);
+    if (self_n > 0 and self_n < self_path.len) {
+        self_path[self_n] = 0;
+        const self_slice = self_path[0..self_n :0];
+        if (widePathIsInsideDir(self_slice, install_dir)) {
+            scheduleSelfCleanup(self_slice, install_dir);
+        }
+    }
 }
 
-fn doInstall(silent: bool) void {
+fn doInstall(silent: bool) bool {
     @setEvalBranchQuota(10000);
     var install_buf: [400]u16 = undefined;
     const install_dir = getInstallDir(&install_buf);
@@ -358,12 +472,12 @@ fn doInstall(silent: bool) void {
     if (!silent) {
         var prompt_buf: [1024]u16 = undefined;
         const prompt = concatW(&prompt_buf, &.{
-            std.unicode.utf8ToUtf16LeStringLiteral("Install EU5 RPC (Europa Universalis V Discord Rich Presence) v4.1.0?\n\nInstall folder:\n"),
+            std.unicode.utf8ToUtf16LeStringLiteral("Install EU5 RPC (Europa Universalis V Discord Rich Presence) v4.1.1-unstable?\n\nInstall folder:\n"),
             install_dir,
             std.unicode.utf8ToUtf16LeStringLiteral("\n\nThis will also create an \"EU5 RPC\" shortcut on your Desktop to launch Europa Universalis V with Discord Rich Presence."),
         });
         if (MessageBoxW(null, prompt.ptr, APP_DISPLAY_NAME, MB_ICONINFORMATION | MB_OKCANCEL) != IDOK) {
-            return;
+            return true;
         }
     }
 
@@ -410,12 +524,16 @@ fn doInstall(silent: bool) void {
                 MB_ICONERROR | MB_OK,
             );
         }
-        return;
+        return false;
     }
 
     var self_path: [400]u16 = std.mem.zeroes([400]u16);
-    if (GetModuleFileNameW(null, &self_path, 399) > 0) {
-        _ = CopyFileW(@ptrCast(&self_path), setup_copy.ptr, 0);
+    const self_n = GetModuleFileNameW(null, &self_path, 399);
+    if (self_n > 0 and self_n < self_path.len) {
+        self_path[self_n] = 0;
+        if (!wideEqlIgnoreCase(self_path[0..self_n], setup_copy)) {
+            _ = CopyFileW(@ptrCast(&self_path), setup_copy.ptr, 0);
+        }
     }
 
     _ = CoInitializeEx(null, COINIT_APARTMENTTHREADED);
@@ -435,6 +553,7 @@ fn doInstall(silent: bool) void {
     CoUninitialize();
 
     registerUninstall(install_dir, setup_copy, ico_path);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, null, null);
 
     if (!silent) {
         _ = MessageBoxW(
@@ -444,6 +563,7 @@ fn doInstall(silent: bool) void {
             MB_ICONINFORMATION | MB_OK,
         );
     }
+    return true;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -459,7 +579,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (uninstall) {
         doUninstall(silent);
-    } else {
-        doInstall(silent);
+    } else if (!doInstall(silent)) {
+        ExitProcess(1);
     }
 }

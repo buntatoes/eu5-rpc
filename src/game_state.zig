@@ -198,12 +198,16 @@ pub const GameState = struct {
             self.active_event_len = 0;
             return;
         }
+        if (self.phase == .lobby) {
+            self.active_event_len = 0;
+        }
 
         if (upd.country()) |c| {
             const existing = self.countryName() orelse "";
             if (!std.mem.eql(u8, existing, c)) {
                 self.setCountryName(c);
                 self.tag_len = 0;
+                self.active_event_len = 0;
             }
         }
         if (upd.year) |y| self.year = y;
@@ -372,4 +376,11 @@ test "game state formats presence for menus, lobby, and in-game modes" {
     state.clearActiveEvent();
     const p2 = state.formatPresence(&cfg.presence, &d_buf, &s_buf);
     try std.testing.expectEqualStrings("Age of Renaissance · Multiplayer (Host) · v1.4.9", p2.state.?);
+
+    // Lobby transition via Steam Rich Presence clears stale active event
+    state.setActiveEvent("At War with Burgundy");
+    const lobby_upd = RichPresenceUpdate{ .phase = .lobby };
+    state.applySteamUpdate(&lobby_upd);
+    try std.testing.expectEqual(GamePhase.lobby, state.phase);
+    try std.testing.expectEqual(@as(?[]const u8, null), state.activeEvent());
 }

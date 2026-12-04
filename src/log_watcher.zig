@@ -542,10 +542,23 @@ fn tailLogFile(
     defer alloc.free(buf);
 
     const got = eu5_files.readFileRange(path_z, start, buf) orelse return;
-    offset_slot.* = start + got;
-    if (got == 0) return;
+    if (got == 0) {
+        if (offset_slot.* == null) offset_slot.* = start;
+        return;
+    }
 
-    var it = std.mem.splitScalar(u8, buf[0..got], '\n');
+    // Only consume up to the last newline so partial writes are never split or lost.
+    const last_nl = std.mem.lastIndexOfScalar(u8, buf[0..got], '\n') orelse {
+        if (skip_partial) {
+            offset_slot.* = start + got;
+        } else if (offset_slot.* == null) {
+            offset_slot.* = start;
+        }
+        return;
+    };
+    offset_slot.* = start + last_nl + 1;
+
+    var it = std.mem.splitScalar(u8, buf[0..last_nl], '\n');
     var first = true;
     while (it.next()) |raw_line| {
         if (first and skip_partial) {
@@ -677,4 +690,27 @@ test "processes defending war, civil war, exploration, and observer lines" {
 
     processMultiplayerLine("Destroying gamestate", &state, null);
     try std.testing.expectEqual(@as(?[]const u8, null), state.activeEvent());
+}
+
+test "tailLogFile preserves partial lines until newline arrives" {
+    if (builtin.os.tag == .windows) return;
+    var path_buf: [128]u8 = undefined;
+    const path = root.bufPrintZ(&path_buf, "/tmp/eu5-rpc-partial-test-{d}.log", .{std.os.linux.getpid()}) catch unreachable;
+
+    const line1 = "[12:00:00][gamestate.cpp:1]: NEW YEAR: 1453\n";
+    const part_a = "[12:01:00][gamestate.cpp:1]: NEW YE";
+    try std.testing.expect(eu5_files.writeFileAll(path.ptr, line1 ++ part_a));
+
+    var state = gs.GameState{};
+    var offset: ?u64 = null;
+    tailLogFile(std.testing.allocator, path.ptr, &offset, &state, null, .game);
+    try std.testing.expectEqual(@as(?u32, 1453), state.year);
+    try std.testing.expectEqual(@as(?u64, line1.len), offset);
+
+    // Complete the second line and re-tail
+    const full = line1 ++ part_a ++ "AR: 1454\n";
+    try std.testing.expect(eu5_files.writeFileAll(path.ptr, full));
+    tailLogFile(std.testing.allocator, path.ptr, &offset, &state, null, .game);
+    try std.testing.expectEqual(@as(?u32, 1454), state.year);
+    try std.testing.expectEqual(@as(?u64, full.len), offset);
 }

@@ -222,7 +222,7 @@ fn appendFormattedValue(out: *std.ArrayList(u8), alloc: std.mem.Allocator, val: 
             try out.appendSlice(alloc, s);
         },
         .string => |s| {
-            if (std.mem.indexOfScalar(u8, s, '\\') != null and std.mem.indexOfScalar(u8, s, '\'') == null and std.mem.indexOfScalar(u8, s, '\n') == null) {
+            if (std.mem.indexOfScalar(u8, s, '\\') != null and std.mem.indexOfScalar(u8, s, '\'') == null and std.mem.indexOfAny(u8, s, "\r\n\t") == null) {
                 try out.append(alloc, '\'');
                 try out.appendSlice(alloc, s);
                 try out.append(alloc, '\'');
@@ -322,4 +322,14 @@ test "parses and roundtrips TOML sections, comments, escapes, booleans, and inte
     try std.testing.expectEqual(@as(?i64, 1000), doc2.getInt("general", "poll_interval_ms"));
     try std.testing.expectEqualStrings("Documents\\Paradox Interactive\\Europa Universalis V", doc2.getString("general", "user_data_folder").?);
     try std.testing.expectEqualStrings("Playing as {country} ({year})", doc2.getString("presence.status", "in_game_with_country").?);
+
+    // Strings with backslashes + control characters round-trip via double-quoted escaping
+    var doc3 = Document.init(std.testing.allocator);
+    defer doc3.deinit();
+    try doc3.set("general", "mixed", .{ .string = "C:\\dir\twith\r\ncontrol" });
+    const dumped3 = try dump(std.testing.allocator, &doc3);
+    defer std.testing.allocator.free(dumped3);
+    var doc4 = try parse(std.testing.allocator, dumped3);
+    defer doc4.deinit();
+    try std.testing.expectEqualStrings("C:\\dir\twith\r\ncontrol", doc4.getString("general", "mixed").?);
 }
