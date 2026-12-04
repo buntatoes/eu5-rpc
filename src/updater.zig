@@ -68,6 +68,7 @@ const win = if (builtin.os.tag == .windows) struct {
         lpProcessInformation: *PROCESS_INFORMATION,
     ) callconv(.winapi) i32;
     extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) callconv(.winapi) u32;
+    extern "kernel32" fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *u32) callconv(.winapi) i32;
     extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) i32;
     extern "advapi32" fn RegOpenKeyExW(
         hKey: HKEY,
@@ -447,6 +448,8 @@ fn parseOctal(field: []const u8) usize {
     return val;
 }
 
+pub const MAX_TAR_BYTES: usize = 64 * 1024 * 1024;
+
 /// Extracts `eu5-rpc-linux-x86_64/eu5-rpc` (or any entry ending in `/eu5-rpc`) from a gzipped USTAR tarball in pure Zig.
 pub fn extractLinuxBinaryFromTarGz(alloc: std.mem.Allocator, gz_bytes: []const u8) ![]u8 {
     var in_reader = std.Io.Reader.fixed(gz_bytes);
@@ -457,7 +460,14 @@ pub fn extractLinuxBinaryFromTarGz(alloc: std.mem.Allocator, gz_bytes: []const u
     var tar_out = std.Io.Writer.Allocating.init(alloc);
     defer tar_out.deinit();
 
-    _ = try dec.reader.streamRemaining(&tar_out.writer);
+    while (true) {
+        const remaining = (MAX_TAR_BYTES + 1) - tar_out.written().len;
+        _ = dec.reader.stream(&tar_out.writer, .limited(remaining)) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (tar_out.written().len > MAX_TAR_BYTES) return error.ArchiveTooLarge;
+    }
     const tar = tar_out.written();
 
     var off: usize = 0;
@@ -477,7 +487,7 @@ pub fn extractLinuxBinaryFromTarGz(alloc: std.mem.Allocator, gz_bytes: []const u
         const name = hdr[0..name_end];
         const size = parseOctal(hdr[124..136]);
         const data_start = off + 512;
-        if (data_start + size > tar.len) return error.TruncatedArchive;
+        if (size > tar.len - data_start) return error.TruncatedArchive;
 
         if (std.mem.endsWith(u8, name, "/eu5-rpc") or std.mem.eql(u8, name, "eu5-rpc")) {
             const payload = tar[data_start .. data_start + size];
@@ -487,15 +497,17 @@ pub fn extractLinuxBinaryFromTarGz(alloc: std.mem.Allocator, gz_bytes: []const u
             return try alloc.dupe(u8, payload);
         }
 
-        const padded = ((size + 511) / 512) * 512;
-        off = data_start + padded;
+        const rem = size % 512;
+        const pad: usize = if (rem == 0) 0 else 512 - rem;
+        if (pad > tar.len - data_start - size) return error.TruncatedArchive;
+        off = data_start + size + pad;
     }
     return error.BinaryNotFound;
 }
 
-/// Downloads and applies the release update for the current OS.
-/// Returns `true` if the update succeeded and the newly installed version was launched (caller should exit).
-pub fn applyUpdate(alloc: std.mem.Allocator, io: std.Io, release: *const ReleaseInfo) bool {
+/// Downloads and installs the release update for the current OS without relaunching yet.
+/// Call `relaunchAfterUpdate()` after releasing the single-instance lock so the new process starts cleanly.
+pub fn installUpdate(alloc: std.mem.Allocator, io: std.Io, release: *const ReleaseInfo) bool {
     if (builtin.os.tag == .windows) {
         const url = release.winAssetUrl() orelse return false;
         const installer_bytes = httpGetAlloc(alloc, io, url, 32 * 1024 * 1024) catch return false;
@@ -512,6 +524,8 @@ pub fn applyUpdate(alloc: std.mem.Allocator, io: std.Io, release: *const Release
 
         // Rename currently running exe to .old so the silent installer can write the fresh eu5-rpc.exe cleanly
         var self_w: [1024]u16 = undefined;
+        var old_w: [1040]u16 = undefined;
+        var renamed_self = false;
         const self_n = win.GetModuleFileNameW(null, &self_w, self_w.len - 1);
         if (self_n > 0 and self_n < self_w.len) {
             self_w[self_n] = 0;
@@ -519,9 +533,8 @@ pub fn applyUpdate(alloc: std.mem.Allocator, io: std.Io, release: *const Release
             if (eu5_files.utf16ToUtf8(self_w[0..self_n], &self_u8_buf)) |self_u8| {
                 var old_u8_buf: [1040]u8 = undefined;
                 if (root.bufPrintZ(&old_u8_buf, "{s}.old", .{self_u8})) |old_u8| {
-                    var old_w: [1040]u16 = undefined;
                     if (eu5_files.utf8ToUtf16Z(old_u8, &old_w)) |ow| {
-                        _ = win.MoveFileExW(@ptrCast(&self_w), ow.ptr, win.MOVEFILE_REPLACE_EXISTING);
+                        renamed_self = (win.MoveFileExW(@ptrCast(&self_w), ow.ptr, win.MOVEFILE_REPLACE_EXISTING) != 0);
                     }
                 } else |_| {}
             }
@@ -529,34 +542,37 @@ pub fn applyUpdate(alloc: std.mem.Allocator, io: std.Io, release: *const Release
 
         // Run silent Zig installer (writes new eu5-rpc.exe, cleans legacy Ruby files & registry, preserves config.toml)
         var cmd_buf: [700]u8 = undefined;
-        const cmd = root.bufPrintZ(&cmd_buf, "\"{s}\" --silent", .{setup_path}) catch return false;
+        const cmd = root.bufPrintZ(&cmd_buf, "\"{s}\" --silent", .{setup_path}) catch {
+            if (renamed_self) _ = win.MoveFileExW(@ptrCast(&old_w), @ptrCast(&self_w), win.MOVEFILE_REPLACE_EXISTING);
+            eu5_files.deleteFileUtf8(setup_path.ptr);
+            return false;
+        };
         var cmd_w: [768]u16 = undefined;
-        const cw = eu5_files.utf8ToUtf16Z(cmd, &cmd_w) orelse return false;
+        const cw = eu5_files.utf8ToUtf16Z(cmd, &cmd_w) orelse {
+            if (renamed_self) _ = win.MoveFileExW(@ptrCast(&old_w), @ptrCast(&self_w), win.MOVEFILE_REPLACE_EXISTING);
+            eu5_files.deleteFileUtf8(setup_path.ptr);
+            return false;
+        };
         var si = std.mem.zeroes(win.STARTUPINFOW);
         si.cb = @sizeOf(win.STARTUPINFOW);
         var pi = std.mem.zeroes(win.PROCESS_INFORMATION);
-        if (win.CreateProcessW(null, @constCast(cw.ptr), null, null, 0, 0, null, null, &si, &pi) == 0) return false;
+        if (win.CreateProcessW(null, @constCast(cw.ptr), null, null, 0, 0, null, null, &si, &pi) == 0) {
+            if (renamed_self) _ = win.MoveFileExW(@ptrCast(&old_w), @ptrCast(&self_w), win.MOVEFILE_REPLACE_EXISTING);
+            eu5_files.deleteFileUtf8(setup_path.ptr);
+            return false;
+        }
         _ = win.WaitForSingleObject(pi.hProcess, win.INFINITE);
+        var exit_code: u32 = 1;
+        _ = win.GetExitCodeProcess(pi.hProcess, &exit_code);
         _ = win.CloseHandle(pi.hProcess);
         _ = win.CloseHandle(pi.hThread);
         eu5_files.deleteFileUtf8(setup_path.ptr);
 
-        // Relaunch the newly installed Zig eu5-rpc.exe (without re-launching EU5 if already running)
-        var la_buf: [512]u8 = undefined;
-        if (eu5_files.getEnvUtf8("LOCALAPPDATA", &la_buf)) |la| {
-            var new_cmd_buf: [700]u8 = undefined;
-            if (root.bufPrintZ(&new_cmd_buf, "\"{s}\\EU5-RPC\\eu5-rpc.exe\" --no-launch --no-update", .{la})) |nc| {
-                var nc_w: [768]u16 = undefined;
-                if (eu5_files.utf8ToUtf16Z(nc, &nc_w)) |ncw| {
-                    var si2 = std.mem.zeroes(win.STARTUPINFOW);
-                    si2.cb = @sizeOf(win.STARTUPINFOW);
-                    var pi2 = std.mem.zeroes(win.PROCESS_INFORMATION);
-                    if (win.CreateProcessW(null, @constCast(ncw.ptr), null, null, 0, 0, null, null, &si2, &pi2) != 0) {
-                        _ = win.CloseHandle(pi2.hProcess);
-                        _ = win.CloseHandle(pi2.hThread);
-                    }
-                }
-            } else |_| {}
+        if (exit_code != 0) {
+            if (renamed_self) {
+                _ = win.MoveFileExW(@ptrCast(&old_w), @ptrCast(&self_w), win.MOVEFILE_REPLACE_EXISTING);
+            }
+            return false;
         }
         return true;
     } else {
@@ -568,10 +584,14 @@ pub fn applyUpdate(alloc: std.mem.Allocator, io: std.Io, release: *const Release
         defer alloc.free(elf_bytes);
 
         var self_buf: [512]u8 = undefined;
-        const self_len = posix.readlink("/proc/self/exe", &self_buf, self_buf.len - 1);
-        if (self_len <= 0) return false;
-        const self_path = self_buf[0..@intCast(self_len)];
-        self_buf[@intCast(self_len)] = 0;
+        const self_len_raw = posix.readlink("/proc/self/exe", &self_buf, self_buf.len - 1);
+        if (self_len_raw <= 0) return false;
+        var self_len: usize = @intCast(self_len_raw);
+        if (std.mem.endsWith(u8, self_buf[0..self_len], " (deleted)")) {
+            self_len -= " (deleted)".len;
+        }
+        const self_path = self_buf[0..self_len];
+        self_buf[self_len] = 0;
 
         var tmp_buf: [560]u8 = undefined;
         const tmp_path = root.bufPrintZ(&tmp_buf, "{s}.new", .{self_path}) catch return false;
@@ -597,8 +617,39 @@ pub fn applyUpdate(alloc: std.mem.Allocator, io: std.Io, release: *const Release
                 } else |_| {}
             } else |_| {}
         }
+        return true;
+    }
+}
 
-        // Spawn refreshed binary cleanly
+/// Spawns the freshly installed binary. Must be called AFTER releasing the single-instance lock.
+pub fn relaunchAfterUpdate() void {
+    if (builtin.os.tag == .windows) {
+        var la_buf: [512]u8 = undefined;
+        if (eu5_files.getEnvUtf8("LOCALAPPDATA", &la_buf)) |la| {
+            var new_cmd_buf: [700]u8 = undefined;
+            if (root.bufPrintZ(&new_cmd_buf, "\"{s}\\EU5-RPC\\eu5-rpc.exe\" --no-launch --no-update", .{la})) |nc| {
+                var nc_w: [768]u16 = undefined;
+                if (eu5_files.utf8ToUtf16Z(nc, &nc_w)) |ncw| {
+                    var si2 = std.mem.zeroes(win.STARTUPINFOW);
+                    si2.cb = @sizeOf(win.STARTUPINFOW);
+                    var pi2 = std.mem.zeroes(win.PROCESS_INFORMATION);
+                    if (win.CreateProcessW(null, @constCast(ncw.ptr), null, null, 0, 0, null, null, &si2, &pi2) != 0) {
+                        _ = win.CloseHandle(pi2.hProcess);
+                        _ = win.CloseHandle(pi2.hThread);
+                    }
+                }
+            } else |_| {}
+        }
+    } else {
+        var self_buf: [512]u8 = undefined;
+        const self_len_raw = posix.readlink("/proc/self/exe", &self_buf, self_buf.len - 1);
+        if (self_len_raw <= 0) return;
+        var self_len: usize = @intCast(self_len_raw);
+        if (std.mem.endsWith(u8, self_buf[0..self_len], " (deleted)")) {
+            self_len -= " (deleted)".len;
+        }
+        self_buf[self_len] = 0;
+
         const pid = posix.fork();
         if (pid == 0) {
             const pid2 = posix.fork();
@@ -616,8 +667,14 @@ pub fn applyUpdate(alloc: std.mem.Allocator, io: std.Io, release: *const Release
             var st: c_int = 0;
             _ = posix.waitpid(pid, &st, 0);
         }
-        return true;
     }
+}
+
+/// Convenience wrapper for CLI `--update` (installs and launches updated binary).
+pub fn applyUpdate(alloc: std.mem.Allocator, io: std.Io, release: *const ReleaseInfo) bool {
+    if (!installUpdate(alloc, io, release)) return false;
+    relaunchAfterUpdate();
+    return true;
 }
 
 test "SemVer parsing and comparison handles v-prefixes, 2-part versions, and Ruby-to-Zig upgrades" {

@@ -41,22 +41,36 @@ const win = if (builtin.os.tag == .windows) struct {
 const posix = if (builtin.os.tag != .windows) struct {
     const AF_UNIX: c_int = 1;
     const SOCK_STREAM: c_int = 1;
+    const POLLIN: i16 = 0x0001;
+    const POLLOUT: i16 = 0x0004;
     const sockaddr_un = extern struct {
         sun_family: u16,
         sun_path: [108]u8,
+    };
+    const PollFd = extern struct {
+        fd: c_int,
+        events: i16,
+        revents: i16,
     };
     extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
     extern "c" fn getpid() c_int;
     extern "c" fn getuid() u32;
     extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
     extern "c" fn connect(fd: c_int, addr: *const anyopaque, addrlen: u32) c_int;
+    extern "c" fn poll(fds: [*]PollFd, nfds: usize, timeout: c_int) c_int;
     extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
     extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
     extern "c" fn close(fd: c_int) c_int;
+    extern "c" fn socketpair(domain: c_int, sock_type: c_int, protocol: c_int, sv: *[2]c_int) c_int;
 } else struct {};
 
 pub const OP_HANDSHAKE: u32 = 0;
 pub const OP_FRAME: u32 = 1;
+pub const OP_CLOSE: u32 = 2;
+pub const OP_PING: u32 = 3;
+pub const OP_PONG: u32 = 4;
+pub const MAX_FRAME_BYTES: u32 = 1024 * 1024;
+pub const IO_TIMEOUT_MS: c_int = 5000;
 
 const FixedWriter = struct {
     buf: []u8,
@@ -170,9 +184,18 @@ pub fn buildActivityJson(
     return w.slice();
 }
 
+pub fn buildHandshakeJson(buf: []u8, app_id: []const u8) ![]const u8 {
+    var w = FixedWriter{ .buf = buf };
+    try w.writeAll("{\"v\":1,\"client_id\":");
+    try writeJsonEscaped(&w, app_id);
+    try w.writeByte('}');
+    return w.slice();
+}
+
 pub const DiscordIpc = struct {
     connected: bool = false,
     nonce: u64 = 1,
+    io_timeout_ms: c_int = IO_TIMEOUT_MS,
     win_handle: if (builtin.os.tag == .windows) HANDLE else void = if (builtin.os.tag == .windows) INVALID_HANDLE_VALUE else {},
     unix_fd: if (builtin.os.tag != .windows) c_int else void = if (builtin.os.tag != .windows) -1 else {},
 
@@ -183,7 +206,7 @@ pub const DiscordIpc = struct {
         while (idx < 10) : (idx += 1) {
             if (self.openPipe(idx)) {
                 var hs_buf: [256]u8 = undefined;
-                const hs = std.fmt.bufPrint(&hs_buf, "{{\"v\":1,\"client_id\":\"{s}\"}}", .{app_id}) catch {
+                const hs = buildHandshakeJson(&hs_buf, app_id) catch {
                     self.close();
                     return false;
                 };
@@ -337,18 +360,47 @@ pub const DiscordIpc = struct {
     }
 
     fn discardReply(self: *DiscordIpc) bool {
-        var header: [8]u8 = undefined;
-        if (!self.readExact(&header)) return false;
-        const len = std.mem.readInt(u32, header[4..8], .little);
-        if (len > 65536) return false;
-        var sink: [512]u8 = undefined;
-        var rem: usize = len;
-        while (rem > 0) {
-            const chunk = @min(rem, sink.len);
-            if (!self.readExact(sink[0..chunk])) return false;
-            rem -= chunk;
+        var pings: u32 = 0;
+        while (pings < 8) {
+            var header: [8]u8 = undefined;
+            if (!self.readExact(&header)) return false;
+            const opcode = std.mem.readInt(u32, header[0..4], .little);
+            const len = std.mem.readInt(u32, header[4..8], .little);
+            if (len > MAX_FRAME_BYTES) return false;
+
+            if (opcode == OP_PING) {
+                pings += 1;
+                if (len > 4096) return false;
+                var ping_buf: [4096]u8 = undefined;
+                if (len > 0 and !self.readExact(ping_buf[0..len])) return false;
+                if (!self.sendFrame(OP_PONG, ping_buf[0..len])) return false;
+                continue;
+            }
+            if (opcode == OP_CLOSE) {
+                return false;
+            }
+
+            var sink: [512]u8 = undefined;
+            var rem: usize = len;
+            while (rem > 0) {
+                const chunk = @min(rem, sink.len);
+                if (!self.readExact(sink[0..chunk])) return false;
+                rem -= chunk;
+            }
+            return true;
         }
-        return true;
+        return false;
+    }
+
+    fn waitFd(self: *DiscordIpc, events: i16) bool {
+        if (builtin.os.tag == .windows) return true;
+        var pfd = [1]posix.PollFd{.{
+            .fd = self.unix_fd,
+            .events = events,
+            .revents = 0,
+        }};
+        const rc = posix.poll(&pfd, 1, self.io_timeout_ms);
+        return rc > 0;
     }
 
     fn writeAll(self: *DiscordIpc, data: []const u8) bool {
@@ -361,6 +413,7 @@ pub const DiscordIpc = struct {
                 }
                 off += written;
             } else {
+                if (!self.waitFd(posix.POLLOUT)) return false;
                 const n = posix.write(self.unix_fd, data.ptr + off, data.len - off);
                 if (n <= 0) return false;
                 off += @intCast(n);
@@ -379,6 +432,7 @@ pub const DiscordIpc = struct {
                 }
                 off += got;
             } else {
+                if (!self.waitFd(posix.POLLIN)) return false;
                 const n = posix.read(self.unix_fd, out.ptr + off, out.len - off);
                 if (n <= 0) return false;
                 off += @intCast(n);
@@ -405,4 +459,60 @@ test "builds valid escaped EU5 Discord SET_ACTIVITY JSON payload" {
     try std.testing.expect(std.mem.indexOf(u8, json, "\"start\":1700000000") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, root.DEFAULT_LARGE_IMAGE_URL) != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"nonce\":\"eu5-7\"") != null);
+}
+
+test "Discord IPC escapes handshake app_id and handles ping, close, oversize, and timeout" {
+    var hs_buf: [256]u8 = undefined;
+    const hs = try buildHandshakeJson(&hs_buf, "id\"with\\quote");
+    try std.testing.expectEqualStrings("{\"v\":1,\"client_id\":\"id\\\"with\\\\quote\"}", hs);
+
+    if (builtin.os.tag == .windows) return;
+
+    var fds: [2]c_int = .{ -1, -1 };
+    try std.testing.expectEqual(@as(c_int, 0), posix.socketpair(posix.AF_UNIX, posix.SOCK_STREAM, 0, &fds));
+    defer {
+        if (fds[0] >= 0) _ = posix.close(fds[0]);
+        if (fds[1] >= 0) _ = posix.close(fds[1]);
+    }
+
+    var ipc = DiscordIpc{ .connected = true, .unix_fd = fds[0], .io_timeout_ms = 120 };
+    // Send OP_PING followed by OP_FRAME
+    const ping_body = "hello";
+    var hdr: [8]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], OP_PING, .little);
+    std.mem.writeInt(u32, hdr[4..8], ping_body.len, .little);
+    _ = posix.write(fds[1], &hdr, hdr.len);
+    _ = posix.write(fds[1], ping_body.ptr, ping_body.len);
+
+    const frame_body = "{}";
+    std.mem.writeInt(u32, hdr[0..4], OP_FRAME, .little);
+    std.mem.writeInt(u32, hdr[4..8], frame_body.len, .little);
+    _ = posix.write(fds[1], &hdr, hdr.len);
+    _ = posix.write(fds[1], frame_body.ptr, frame_body.len);
+
+    try std.testing.expect(ipc.discardReply());
+
+    // Verify OP_PONG echo was sent back
+    var pong_hdr: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, 8), posix.read(fds[1], &pong_hdr, 8));
+    try std.testing.expectEqual(OP_PONG, std.mem.readInt(u32, pong_hdr[0..4], .little));
+    try std.testing.expectEqual(@as(u32, ping_body.len), std.mem.readInt(u32, pong_hdr[4..8], .little));
+    var pong_body: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, ping_body.len), posix.read(fds[1], &pong_body, ping_body.len));
+    try std.testing.expectEqualStrings(ping_body, pong_body[0..ping_body.len]);
+
+    // OP_CLOSE fails discardReply
+    std.mem.writeInt(u32, hdr[0..4], OP_CLOSE, .little);
+    std.mem.writeInt(u32, hdr[4..8], 0, .little);
+    _ = posix.write(fds[1], &hdr, hdr.len);
+    try std.testing.expect(!ipc.discardReply());
+
+    // Oversized frame fails discardReply
+    std.mem.writeInt(u32, hdr[0..4], OP_FRAME, .little);
+    std.mem.writeInt(u32, hdr[4..8], MAX_FRAME_BYTES + 1, .little);
+    _ = posix.write(fds[1], &hdr, hdr.len);
+    try std.testing.expect(!ipc.discardReply());
+
+    // Stalled peer times out cleanly
+    try std.testing.expect(!ipc.discardReply());
 }

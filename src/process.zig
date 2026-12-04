@@ -64,7 +64,8 @@ const posix = if (builtin.os.tag != .windows) struct {
 /// Native zero-subprocess, 100% VAC-safe & read-only process watcher.
 /// Windows: CreateToolhelp32Snapshot (never calls ReadProcessMemory or injects code).
 /// Linux:   /proc/<pid>/comm and /proc/<pid>/cmdline scan (never opens /proc/<pid>/mem or calls ptrace).
-/// Supports native Linux, Steam Proton, Wine, GE-Proton, Steam Linux Runtime, Gamescope, GameMode, MangoHud, umu, and NixOS steam-run.
+/// Supports native Linux, Steam Proton, Wine, GE-Proton, Pisco/Vodka (experimental), Steam Linux Runtime,
+/// Gamescope, GameMode, MangoHud, umu, and NixOS steam-run.
 fn basenameAny(path: []const u8) []const u8 {
     var start: usize = 0;
     for (path, 0..) |c, i| {
@@ -115,7 +116,23 @@ pub fn argMatchesTarget(raw_arg: []const u8, target_exe: []const u8, target_no_e
     return false;
 }
 
+fn isPiscoWrapper(base: []const u8) bool {
+    const wrappers = [_][]const u8{
+        "pisco",
+        "pisco-unstable",
+        "vodka",
+        "vodka64",
+        "vodka-preloader",
+        "vodka64-preloader",
+    };
+    for (wrappers) |w| {
+        if (std.ascii.eqlIgnoreCase(base, w)) return true;
+    }
+    return false;
+}
+
 fn isWineWrapper(base: []const u8) bool {
+    if (isPiscoWrapper(base)) return true;
     const wrappers = [_][]const u8{
         "wine",
         "wine64",
@@ -128,6 +145,33 @@ fn isWineWrapper(base: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(base, w)) return true;
     }
     return false;
+}
+
+/// Returns true if a NUL-delimited Linux `/proc/<pid>/cmdline` buffer is running `target_exe`
+/// specifically under Pisco / Vodka (experimental compatibility tool support).
+pub fn cmdlineMatchesPiscoTarget(cmdline: []const u8, target_exe: []const u8) bool {
+    if (cmdline.len == 0) return false;
+    const target_no_exe = if (std.mem.endsWith(u8, target_exe, ".exe"))
+        target_exe[0 .. target_exe.len - 4]
+    else
+        target_exe;
+
+    var saw_pisco = false;
+    var saw_target = false;
+    var it = std.mem.splitScalar(u8, cmdline, 0);
+    while (it.next()) |arg| {
+        if (arg.len == 0) continue;
+        const base = basenameAny(trimArg(arg));
+        if (isPiscoWrapper(base)) {
+            saw_pisco = true;
+            continue;
+        }
+        if (saw_pisco and arg[0] != '-' and argMatchesTarget(arg, target_exe, target_no_exe, false)) {
+            saw_target = true;
+            break;
+        }
+    }
+    return saw_pisco and saw_target;
 }
 
 fn isLinuxRuntimeWrapper(base: []const u8) bool {
@@ -315,6 +359,35 @@ pub fn eu5Running() bool {
     return processRunning("eu5.exe");
 }
 
+/// Experimental: returns true on Linux when EU5 is currently running under Pisco / Vodka.
+pub fn eu5RunningViaPisco() bool {
+    if (builtin.os.tag == .windows) return false;
+    const dir = posix.opendir("/proc") orelse return false;
+    defer _ = posix.closedir(dir);
+
+    const self_pid: u32 = @intCast(posix.getpid());
+    while (posix.readdir(dir)) |ent| {
+        const dname_ptr: [*:0]const u8 = @ptrCast(&ent.d_name);
+        const dname = std.mem.span(dname_ptr);
+        if (dname.len == 0 or dname[0] < '0' or dname[0] > '9') continue;
+        const pid = std.fmt.parseInt(u32, dname, 10) catch continue;
+        if (pid == self_pid) continue;
+
+        var path_buf: [128]u8 = undefined;
+        if (root.bufPrintZ(&path_buf, "/proc/{s}/cmdline", .{dname})) |cmd_path| {
+            if (posix.fopen(cmd_path.ptr, "rb")) |fp| {
+                defer _ = posix.fclose(fp);
+                var cmd_buf: [4096]u8 = undefined;
+                const n = posix.fread(&cmd_buf, 1, cmd_buf.len, fp);
+                if (n > 0 and cmdlineMatchesPiscoTarget(cmd_buf[0..n], "eu5.exe")) {
+                    return true;
+                }
+            }
+        } else |_| {}
+    }
+    return false;
+}
+
 const WinCloseCtx = struct {
     pids: []const u32,
 };
@@ -427,4 +500,26 @@ test "cmdline matching avoids false positives on eu5-rpc, steam, shells, env ech
     try std.testing.expect(!cmdlineMatchesTarget("/usr/bin/env\x00FOO=1\x00echo\x00eu5.exe\x00", "eu5.exe"));
     try std.testing.expect(!cmdlineMatchesTarget("python3\x00script.py\x00--target=eu5.exe\x00", "eu5.exe"));
     try std.testing.expect(!cmdlineMatchesTarget("/opt/tools/my_eu5.exe\x00", "eu5.exe"));
+}
+
+test "cmdline matching detects experimental Pisco and Vodka EU5 launches without false positives" {
+    // Direct Vodka runtime invocation by Pisco
+    const vodka_cmd = "/opt/steam/compatibilitytools.d/pisco/files/bin/vodka\x00/mnt/games/SteamLibrary/steamapps/common/Europa Universalis V/binaries/eu5.exe\x00";
+    try std.testing.expect(cmdlineMatchesTarget(vodka_cmd, "eu5.exe"));
+    try std.testing.expect(cmdlineMatchesPiscoTarget(vodka_cmd, "eu5.exe"));
+
+    // Pisco launcher waitforexitandrun wrapper
+    const pisco_cmd = "/opt/steam/compatibilitytools.d/pisco-unstable/pisco\x00waitforexitandrun\x00/mnt/games/binaries/eu5.exe\x00";
+    try std.testing.expect(cmdlineMatchesTarget(pisco_cmd, "eu5.exe"));
+    try std.testing.expect(cmdlineMatchesPiscoTarget(pisco_cmd, "eu5.exe"));
+
+    // Steam reaper wrapping Pisco + Vodka
+    const reaper_pisco = "/usr/bin/reaper\x00SteamLaunch\x00AppId=3450310\x00--\x00/opt/pisco/pisco\x00waitforexitandrun\x00/mnt/games/binaries/eu5.exe\x00";
+    try std.testing.expect(cmdlineMatchesTarget(reaper_pisco, "eu5.exe"));
+    try std.testing.expect(cmdlineMatchesPiscoTarget(reaper_pisco, "eu5.exe"));
+
+    // Unrelated Pisco/Vodka daemons must never false-match
+    try std.testing.expect(!cmdlineMatchesTarget("/opt/pisco/files/bin/vodkaserver\x00-p\x00", "eu5.exe"));
+    try std.testing.expect(!cmdlineMatchesTarget("/opt/pisco/files/bin/vodka\x00vodkaboot\x00", "eu5.exe"));
+    try std.testing.expect(!cmdlineMatchesPiscoTarget("/opt/proton/proton\x00waitforexitandrun\x00/mnt/games/binaries/eu5.exe\x00", "eu5.exe"));
 }

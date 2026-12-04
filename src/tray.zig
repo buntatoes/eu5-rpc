@@ -82,7 +82,7 @@ pub const Tray = struct {
     }
 
     pub fn updateStatus(self: *Tray, status_text: []const u8, is_game_running: bool) void {
-        self.game_running.store(is_game_running, .release);
+        const prev_running = self.game_running.swap(is_game_running, .acq_rel);
         self.mu.lock();
         const same = (status_text.len == self.status_len) and
             std.mem.eql(u8, self.status_buf[0..self.status_len], status_text);
@@ -93,7 +93,7 @@ pub const Tray = struct {
         }
         self.mu.unlock();
 
-        if (!same) {
+        if (!same or prev_running != is_game_running) {
             self.status_dirty.store(true, .release);
             if (builtin.os.tag == .windows) {
                 const raw_hwnd = self.win_hwnd.load(.acquire);
@@ -310,6 +310,7 @@ const win = if (builtin.os.tag == .windows) struct {
         lpParam: ?*anyopaque,
     ) callconv(.winapi) HWND;
     extern "user32" fn DestroyWindow(hWnd: HWND) callconv(.winapi) i32;
+    extern "user32" fn IsWindow(hWnd: HWND) callconv(.winapi) i32;
     extern "user32" fn DefWindowProcW(hWnd: HWND, Msg: u32, wParam: usize, lParam: isize) callconv(.winapi) isize;
     extern "user32" fn RegisterWindowMessageW(lpString: [*:0]const u16) callconv(.winapi) u32;
     extern "user32" fn LoadIconW(hInstance: HINSTANCE, lpIconName: usize) callconv(.winapi) HICON;
@@ -515,6 +516,16 @@ fn runWindowsTray(tray: *Tray) void {
     defer tray.win_hwnd.store(0, .release);
 
     winUpdateTrayIcon(hwnd, win.NIM_ADD, tray);
+    defer {
+        var nid = std.mem.zeroes(win.NOTIFYICONDATAW);
+        nid.cbSize = @sizeOf(win.NOTIFYICONDATAW);
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        _ = win.Shell_NotifyIconW(win.NIM_DELETE, &nid);
+        if (win.IsWindow(hwnd) != 0) {
+            _ = win.DestroyWindow(hwnd);
+        }
+    }
 
     var m: win.MSG = undefined;
     while (!tray.stop_flag.load(.acquire)) {
@@ -596,6 +607,7 @@ const DBusApi = struct {
     message_iter_init: *const fn (*anyopaque, *DBusIterBuf) callconv(.c) u32,
     message_iter_get_arg_type: *const fn (*DBusIterBuf) callconv(.c) c_int,
     message_iter_get_basic: *const fn (*DBusIterBuf, *anyopaque) callconv(.c) void,
+    message_iter_recurse: *const fn (*DBusIterBuf, *DBusIterBuf) callconv(.c) void,
     message_iter_next: *const fn (*DBusIterBuf) callconv(.c) u32,
     message_iter_init_append: *const fn (*anyopaque, *DBusIterBuf) callconv(.c) void,
     message_iter_append_basic: *const fn (*DBusIterBuf, c_int, *const anyopaque) callconv(.c) u32,
@@ -636,6 +648,7 @@ const DBusApi = struct {
             .message_iter_init = loadSym(h, *const fn (*anyopaque, *DBusIterBuf) callconv(.c) u32, "dbus_message_iter_init") orelse return null,
             .message_iter_get_arg_type = loadSym(h, *const fn (*DBusIterBuf) callconv(.c) c_int, "dbus_message_iter_get_arg_type") orelse return null,
             .message_iter_get_basic = loadSym(h, *const fn (*DBusIterBuf, *anyopaque) callconv(.c) void, "dbus_message_iter_get_basic") orelse return null,
+            .message_iter_recurse = loadSym(h, *const fn (*DBusIterBuf, *DBusIterBuf) callconv(.c) void, "dbus_message_iter_recurse") orelse return null,
             .message_iter_next = loadSym(h, *const fn (*DBusIterBuf) callconv(.c) u32, "dbus_message_iter_next") orelse return null,
             .message_iter_init_append = loadSym(h, *const fn (*anyopaque, *DBusIterBuf) callconv(.c) void, "dbus_message_iter_init_append") orelse return null,
             .message_iter_append_basic = loadSym(h, *const fn (*DBusIterBuf, c_int, *const anyopaque) callconv(.c) u32, "dbus_message_iter_append_basic") orelse return null,
@@ -969,13 +982,39 @@ fn sniMessageHandler(conn: *anyopaque, msg: *anyopaque, user_data: ?*anyopaque) 
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
 }
 
-fn dbusAppendMenuItem(
-    api: *const DBusApi,
-    children_arr: *DBusIterBuf,
+const MenuItemSpec = struct {
     id: i32,
     label: ?[*:0]const u8,
     is_separator: bool,
     enabled: bool,
+};
+
+fn buildMenuSpecs(hdr_z: [*:0]const u8, running: bool) [7]MenuItemSpec {
+    return .{
+        .{ .id = 1, .label = hdr_z, .is_separator = false, .enabled = false },
+        .{ .id = 2, .label = null, .is_separator = true, .enabled = false },
+        .{ .id = 3, .label = "Launch Europa Universalis V", .is_separator = false, .enabled = !running },
+        .{ .id = 4, .label = "Check for Updates", .is_separator = false, .enabled = true },
+        .{ .id = 5, .label = "Open Config Folder", .is_separator = false, .enabled = true },
+        .{ .id = 6, .label = null, .is_separator = true, .enabled = false },
+        .{ .id = 7, .label = "Quit (Close EU5 & RPC)", .is_separator = false, .enabled = true },
+    };
+}
+
+fn dbusAppendMenuItemProps(api: *const DBusApi, props: *DBusIterBuf, spec: MenuItemSpec) void {
+    if (spec.is_separator) {
+        dbusAppendDictStrVarStr(api, props, "type", "separator");
+    } else {
+        if (spec.label) |lbl| dbusAppendDictStrVarStr(api, props, "label", lbl);
+        dbusAppendDictStrVarBool(api, props, "enabled", spec.enabled);
+        dbusAppendDictStrVarBool(api, props, "visible", true);
+    }
+}
+
+fn dbusAppendMenuItem(
+    api: *const DBusApi,
+    children_arr: *DBusIterBuf,
+    spec: MenuItemSpec,
 ) void {
     var v_iter: DBusIterBuf = .{};
     var item_struct: DBusIterBuf = .{};
@@ -984,15 +1023,9 @@ fn dbusAppendMenuItem(
 
     _ = api.message_iter_open_container(children_arr, DBUS_TYPE_VARIANT, "(ia{sv}av)", &v_iter);
     _ = api.message_iter_open_container(&v_iter, DBUS_TYPE_STRUCT, null, &item_struct);
-    dbusAppendI32(api, &item_struct, id);
+    dbusAppendI32(api, &item_struct, spec.id);
     _ = api.message_iter_open_container(&item_struct, DBUS_TYPE_ARRAY, "{sv}", &props);
-    if (is_separator) {
-        dbusAppendDictStrVarStr(api, &props, "type", "separator");
-    } else {
-        if (label) |lbl| dbusAppendDictStrVarStr(api, &props, "label", lbl);
-        dbusAppendDictStrVarBool(api, &props, "enabled", enabled);
-        dbusAppendDictStrVarBool(api, &props, "visible", true);
-    }
+    dbusAppendMenuItemProps(api, &props, spec);
     _ = api.message_iter_close_container(&item_struct, &props);
     _ = api.message_iter_open_container(&item_struct, DBUS_TYPE_ARRAY, "v", &kids);
     _ = api.message_iter_close_container(&item_struct, &kids);
@@ -1073,6 +1106,12 @@ fn menuMessageHandler(conn: *anyopaque, msg: *anyopaque, user_data: ?*anyopaque)
     }
 
     if (api.message_is_method_call(msg, "com.canonical.dbusmenu", "GetLayout") != 0) {
+        var parent_id: i32 = 0;
+        var in_it: DBusIterBuf = .{};
+        if (api.message_iter_init(msg, &in_it) != 0 and api.message_iter_get_arg_type(&in_it) == DBUS_TYPE_INT32) {
+            api.message_iter_get_basic(&in_it, @ptrCast(&parent_id));
+        }
+
         if (api.message_new_method_return(msg)) |reply| {
             defer api.message_unref(reply);
             var out_it: DBusIterBuf = .{};
@@ -1085,23 +1124,31 @@ fn menuMessageHandler(conn: *anyopaque, msg: *anyopaque, user_data: ?*anyopaque)
             var hdr_buf: [240]u8 = undefined;
             const hdr_z = root.bufPrintZ(&hdr_buf, "EU5 RPC v{s} - {s}", .{ root.VERSION, st }) catch "EU5 RPC";
             const running = ctx.tray.game_running.load(.acquire);
+            const specs = buildMenuSpecs(hdr_z.ptr, running);
 
             api.message_iter_init_append(reply, &out_it);
             dbusAppendU32(api, &out_it, ctx.menu_revision);
             _ = api.message_iter_open_container(&out_it, DBUS_TYPE_STRUCT, null, &root_struct);
-            dbusAppendI32(api, &root_struct, 0);
+            dbusAppendI32(api, &root_struct, parent_id);
             _ = api.message_iter_open_container(&root_struct, DBUS_TYPE_ARRAY, "{sv}", &root_props);
-            dbusAppendDictStrVarStr(api, &root_props, "children-display", "submenu");
+            if (parent_id == 0) {
+                dbusAppendDictStrVarStr(api, &root_props, "children-display", "submenu");
+            } else {
+                for (specs) |sp| {
+                    if (sp.id == parent_id) {
+                        dbusAppendMenuItemProps(api, &root_props, sp);
+                        break;
+                    }
+                }
+            }
             _ = api.message_iter_close_container(&root_struct, &root_props);
 
             _ = api.message_iter_open_container(&root_struct, DBUS_TYPE_ARRAY, "v", &children);
-            dbusAppendMenuItem(api, &children, 1, hdr_z.ptr, false, false);
-            dbusAppendMenuItem(api, &children, 2, null, true, false);
-            dbusAppendMenuItem(api, &children, 3, "Launch Europa Universalis V", false, !running);
-            dbusAppendMenuItem(api, &children, 4, "Check for Updates", false, true);
-            dbusAppendMenuItem(api, &children, 5, "Open Config Folder", false, true);
-            dbusAppendMenuItem(api, &children, 6, null, true, false);
-            dbusAppendMenuItem(api, &children, 7, "Quit (Close EU5 & RPC)", false, true);
+            if (parent_id == 0) {
+                for (specs) |sp| {
+                    dbusAppendMenuItem(api, &children, sp);
+                }
+            }
             _ = api.message_iter_close_container(&root_struct, &children);
             _ = api.message_iter_close_container(&out_it, &root_struct);
 
@@ -1112,12 +1159,55 @@ fn menuMessageHandler(conn: *anyopaque, msg: *anyopaque, user_data: ?*anyopaque)
     }
 
     if (api.message_is_method_call(msg, "com.canonical.dbusmenu", "GetGroupProperties") != 0) {
+        var req_ids: [32]i32 = undefined;
+        var req_count: usize = 0;
+        var in_it: DBusIterBuf = .{};
+        if (api.message_iter_init(msg, &in_it) != 0 and api.message_iter_get_arg_type(&in_it) == DBUS_TYPE_ARRAY) {
+            var arr_it: DBusIterBuf = .{};
+            api.message_iter_recurse(&in_it, &arr_it);
+            while (api.message_iter_get_arg_type(&arr_it) == DBUS_TYPE_INT32 and req_count < req_ids.len) {
+                var id_val: i32 = 0;
+                api.message_iter_get_basic(&arr_it, @ptrCast(&id_val));
+                req_ids[req_count] = id_val;
+                req_count += 1;
+                if (api.message_iter_next(&arr_it) == 0) break;
+            }
+        }
+
         if (api.message_new_method_return(msg)) |reply| {
             defer api.message_unref(reply);
+            var st_raw: [192]u8 = undefined;
+            const st = ctx.tray.copyStatus(&st_raw);
+            var hdr_buf: [240]u8 = undefined;
+            const hdr_z = root.bufPrintZ(&hdr_buf, "EU5 RPC v{s} - {s}", .{ root.VERSION, st }) catch "EU5 RPC";
+            const running = ctx.tray.game_running.load(.acquire);
+            const specs = buildMenuSpecs(hdr_z.ptr, running);
+
             var out_it: DBusIterBuf = .{};
             var arr: DBusIterBuf = .{};
             api.message_iter_init_append(reply, &out_it);
             _ = api.message_iter_open_container(&out_it, DBUS_TYPE_ARRAY, "(ia{sv})", &arr);
+            for (specs) |sp| {
+                var include = (req_count == 0);
+                if (!include) {
+                    for (req_ids[0..req_count]) |rid| {
+                        if (rid == sp.id) {
+                            include = true;
+                            break;
+                        }
+                    }
+                }
+                if (!include) continue;
+
+                var item_st: DBusIterBuf = .{};
+                var props: DBusIterBuf = .{};
+                _ = api.message_iter_open_container(&arr, DBUS_TYPE_STRUCT, null, &item_st);
+                dbusAppendI32(api, &item_st, sp.id);
+                _ = api.message_iter_open_container(&item_st, DBUS_TYPE_ARRAY, "{sv}", &props);
+                dbusAppendMenuItemProps(api, &props, sp);
+                _ = api.message_iter_close_container(&item_st, &props);
+                _ = api.message_iter_close_container(&arr, &item_st);
+            }
             _ = api.message_iter_close_container(&out_it, &arr);
             _ = api.connection_send(conn, reply, null);
             api.connection_flush(conn);
@@ -1350,4 +1440,9 @@ test "Tray controller safely tracks status updates and actions" {
     t.quit_requested.store(true, .release);
     try std.testing.expectEqual(TrayAction.quit_all, t.pollAction());
     try std.testing.expectEqual(TrayAction.none, t.pollAction());
+
+    // Toggling game_running marks status_dirty even if text is unchanged
+    t.status_dirty.store(false, .release);
+    t.updateStatus("Playing as France (1454)", false);
+    try std.testing.expectEqual(true, t.status_dirty.load(.acquire));
 }
