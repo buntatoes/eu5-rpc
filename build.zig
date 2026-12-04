@@ -133,7 +133,7 @@ pub fn build(b: *std.Build) void {
     attachWindowsIcon(b, installer_mod);
 
     const setup_exe = b.addExecutable(.{
-        .name = "EU5-RPC-Setup-v4.1.1-unstable-win64",
+        .name = "EU5-RPC-Setup-v4.1.1RC-win64",
         .root_module = installer_mod,
     });
     setup_exe.subsystem = .windows;
@@ -141,7 +141,7 @@ pub fn build(b: *std.Build) void {
     const install_setup = b.addInstallFileWithDir(
         setup_exe.getEmittedBin(),
         .{ .custom = "../dist" },
-        "EU5-RPC-Setup-v4.1.1-unstable-win64.exe",
+        "EU5-RPC-Setup-v4.1.1RC-win64.exe",
     );
     package_step.dependOn(&install_setup.step);
 

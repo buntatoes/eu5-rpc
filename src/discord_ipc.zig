@@ -9,8 +9,18 @@ const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
 const GENERIC_READ: u32 = 0x80000000;
 const GENERIC_WRITE: u32 = 0x40000000;
 const OPEN_EXISTING: u32 = 3;
+const FILE_FLAG_OVERLAPPED: u32 = 0x40000000;
+const ERROR_IO_PENDING: u32 = 997;
+const WAIT_OBJECT_0: u32 = 0;
 
 const win = if (builtin.os.tag == .windows) struct {
+    const OVERLAPPED = extern struct {
+        Internal: usize = 0,
+        InternalHigh: usize = 0,
+        Offset: u32 = 0,
+        OffsetHigh: u32 = 0,
+        hEvent: HANDLE = null,
+    };
     extern "kernel32" fn CreateFileA(
         lpFileName: [*:0]const u8,
         dwDesiredAccess: u32,
@@ -24,16 +34,31 @@ const win = if (builtin.os.tag == .windows) struct {
         hFile: HANDLE,
         lpBuffer: [*]const u8,
         nNumberOfBytesToWrite: u32,
-        lpNumberOfBytesWritten: *u32,
-        lpOverlapped: ?*anyopaque,
+        lpNumberOfBytesWritten: ?*u32,
+        lpOverlapped: ?*OVERLAPPED,
     ) callconv(.winapi) i32;
     extern "kernel32" fn ReadFile(
         hFile: HANDLE,
         lpBuffer: [*]u8,
         nNumberOfBytesToRead: u32,
-        lpNumberOfBytesRead: *u32,
-        lpOverlapped: ?*anyopaque,
+        lpNumberOfBytesRead: ?*u32,
+        lpOverlapped: ?*OVERLAPPED,
     ) callconv(.winapi) i32;
+    extern "kernel32" fn CreateEventW(
+        lpEventAttributes: ?*anyopaque,
+        bManualReset: i32,
+        bInitialState: i32,
+        lpName: ?[*:0]const u16,
+    ) callconv(.winapi) HANDLE;
+    extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) callconv(.winapi) u32;
+    extern "kernel32" fn GetOverlappedResult(
+        hFile: HANDLE,
+        lpOverlapped: *OVERLAPPED,
+        lpNumberOfBytesTransferred: *u32,
+        bWait: i32,
+    ) callconv(.winapi) i32;
+    extern "kernel32" fn CancelIoEx(hFile: HANDLE, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) i32;
+    extern "kernel32" fn GetLastError() callconv(.winapi) u32;
     extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) i32;
     extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
 } else struct {};
@@ -267,8 +292,9 @@ pub const DiscordIpc = struct {
             "{{\"cmd\":\"SET_ACTIVITY\",\"args\":{{\"pid\":{d},\"activity\":null}},\"nonce\":\"eu5-{d}\"}}",
             .{ pid, self.nonce },
         ) catch return;
-        _ = self.sendFrame(OP_FRAME, payload);
-        _ = self.discardReply();
+        if (!self.sendFrame(OP_FRAME, payload) or !self.discardReply()) {
+            self.close();
+        }
     }
 
     pub fn close(self: *DiscordIpc) void {
@@ -296,7 +322,7 @@ pub const DiscordIpc = struct {
                 0,
                 null,
                 OPEN_EXISTING,
-                0,
+                FILE_FLAG_OVERLAPPED,
                 null,
             );
             if (h == INVALID_HANDLE_VALUE) return false;
@@ -403,14 +429,33 @@ pub const DiscordIpc = struct {
         return rc > 0;
     }
 
+    fn winOverlappedFinish(self: *DiscordIpc, ok: i32, ov: *win.OVERLAPPED, ev: HANDLE, transferred: *u32) bool {
+        if (ok != 0) {
+            if (win.GetOverlappedResult(self.win_handle, ov, transferred, 0) == 0) return false;
+            return transferred.* > 0;
+        }
+        if (win.GetLastError() != ERROR_IO_PENDING) return false;
+        const timeout_ms: u32 = if (self.io_timeout_ms > 0) @intCast(self.io_timeout_ms) else 5000;
+        if (win.WaitForSingleObject(ev, timeout_ms) != WAIT_OBJECT_0) {
+            _ = win.CancelIoEx(self.win_handle, ov);
+            var dummy: u32 = 0;
+            _ = win.GetOverlappedResult(self.win_handle, ov, &dummy, 1);
+            return false;
+        }
+        if (win.GetOverlappedResult(self.win_handle, ov, transferred, 0) == 0) return false;
+        return transferred.* > 0;
+    }
+
     fn writeAll(self: *DiscordIpc, data: []const u8) bool {
         var off: usize = 0;
         while (off < data.len) {
             if (builtin.os.tag == .windows) {
+                const ev = win.CreateEventW(null, 1, 0, null) orelse return false;
+                defer _ = win.CloseHandle(ev);
+                var ov = win.OVERLAPPED{ .hEvent = ev };
                 var written: u32 = 0;
-                if (win.WriteFile(self.win_handle, data.ptr + off, @intCast(data.len - off), &written, null) == 0 or written == 0) {
-                    return false;
-                }
+                const ok = win.WriteFile(self.win_handle, data.ptr + off, @intCast(data.len - off), null, &ov);
+                if (!self.winOverlappedFinish(ok, &ov, ev, &written)) return false;
                 off += written;
             } else {
                 if (!self.waitFd(posix.POLLOUT)) return false;
@@ -426,10 +471,12 @@ pub const DiscordIpc = struct {
         var off: usize = 0;
         while (off < out.len) {
             if (builtin.os.tag == .windows) {
+                const ev = win.CreateEventW(null, 1, 0, null) orelse return false;
+                defer _ = win.CloseHandle(ev);
+                var ov = win.OVERLAPPED{ .hEvent = ev };
                 var got: u32 = 0;
-                if (win.ReadFile(self.win_handle, out.ptr + off, @intCast(out.len - off), &got, null) == 0 or got == 0) {
-                    return false;
-                }
+                const ok = win.ReadFile(self.win_handle, out.ptr + off, @intCast(out.len - off), null, &ov);
+                if (!self.winOverlappedFinish(ok, &ov, ev, &got)) return false;
                 off += got;
             } else {
                 if (!self.waitFd(posix.POLLIN)) return false;

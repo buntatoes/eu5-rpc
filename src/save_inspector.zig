@@ -350,8 +350,11 @@ pub fn mergeHeader(meta: *SaveMetadata, raw: []const u8) void {
                     if (j - c_start >= 2) {
                         meta.setDateStr(raw[i..d.end]);
                         meta.year = d.first;
-                        const country = stripTrailingHexHash(raw[c_start..j]);
-                        if (country.len > 0) meta.setCountryName(country);
+                        const raw_country = stripTrailingHexHash(raw[c_start..j]);
+                        var clean_buf: [64]u8 = undefined;
+                        const clean_len = @import("root.zig").copySanitizedUtf8(&clean_buf, raw_country);
+                        const country = std.mem.trim(u8, clean_buf[0..clean_len], " \t");
+                        if (country.len >= 2) meta.setCountryName(country);
                         break;
                     }
                 }

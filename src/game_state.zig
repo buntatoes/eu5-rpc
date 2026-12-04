@@ -325,8 +325,7 @@ pub const GameState = struct {
 };
 
 fn copyTrunc(buf: []u8, src: []const u8) []const u8 {
-    const n = @min(src.len, buf.len);
-    @memcpy(buf[0..n], src[0..n]);
+    const n = @import("root.zig").copySanitizedUtf8(buf, src);
     return buf[0..n];
 }
 
@@ -340,8 +339,7 @@ fn appendPart(buf: []u8, pos: usize, part: []const u8) usize {
             p += sep.len;
         }
     }
-    const copy_n = @min(part.len, buf.len - p);
-    @memcpy(buf[p .. p + copy_n], part[0..copy_n]);
+    const copy_n = @import("root.zig").copySanitizedUtf8(buf[p..], part);
     return p + copy_n;
 }
 

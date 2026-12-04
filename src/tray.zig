@@ -82,14 +82,17 @@ pub const Tray = struct {
     }
 
     pub fn updateStatus(self: *Tray, status_text: []const u8, is_game_running: bool) void {
+        var clean_buf: [192]u8 = undefined;
+        const clean_len = root.copySanitizedUtf8(&clean_buf, status_text);
+        const clean = clean_buf[0..clean_len];
+
         const prev_running = self.game_running.swap(is_game_running, .acq_rel);
         self.mu.lock();
-        const same = (status_text.len == self.status_len) and
-            std.mem.eql(u8, self.status_buf[0..self.status_len], status_text);
+        const same = (clean.len == self.status_len) and
+            std.mem.eql(u8, self.status_buf[0..self.status_len], clean);
         if (!same) {
-            const n = @min(status_text.len, self.status_buf.len);
-            @memcpy(self.status_buf[0..n], status_text[0..n]);
-            self.status_len = n;
+            @memcpy(self.status_buf[0..clean.len], clean);
+            self.status_len = clean.len;
         }
         self.mu.unlock();
 
@@ -106,12 +109,8 @@ pub const Tray = struct {
 
     pub fn notify(self: *Tray, title: []const u8, body: []const u8) void {
         self.mu.lock();
-        const tn = @min(title.len, self.notify_title_buf.len);
-        @memcpy(self.notify_title_buf[0..tn], title[0..tn]);
-        self.notify_title_len = tn;
-        const bn = @min(body.len, self.notify_body_buf.len);
-        @memcpy(self.notify_body_buf[0..bn], body[0..bn]);
-        self.notify_body_len = bn;
+        self.notify_title_len = root.copySanitizedUtf8(&self.notify_title_buf, title);
+        self.notify_body_len = root.copySanitizedUtf8(&self.notify_body_buf, body);
         self.mu.unlock();
 
         self.notify_pending.store(true, .release);
@@ -748,9 +747,8 @@ fn dbusAppendDictStrVarU32(api: *const DBusApi, dict_iter: *DBusIterBuf, key: [*
 fn dbusAppendTooltipStruct(api: *const DBusApi, iter: *DBusIterBuf, ctx: *LinuxTrayCtx) void {
     var st_raw: [192]u8 = undefined;
     const st = ctx.tray.copyStatus(&st_raw);
-    var st_z: [193]u8 = undefined;
-    @memcpy(st_z[0..st.len], st);
-    st_z[st.len] = 0;
+    var st_z_buf: [193]u8 = undefined;
+    const st_z = root.copySanitizedUtf8Z(&st_z_buf, st);
 
     var title_buf: [64]u8 = undefined;
     const title_z = root.bufPrintZ(&title_buf, "EU5 RPC v{s}", .{root.VERSION}) catch "EU5 RPC";
@@ -762,7 +760,7 @@ fn dbusAppendTooltipStruct(api: *const DBusApi, iter: *DBusIterBuf, ctx: *LinuxT
     _ = api.message_iter_open_container(&str_iter, DBUS_TYPE_ARRAY, "(iiay)", &pix_arr);
     _ = api.message_iter_close_container(&str_iter, &pix_arr);
     dbusAppendStr(api, &str_iter, title_z.ptr);
-    dbusAppendStr(api, &str_iter, @ptrCast(&st_z));
+    dbusAppendStr(api, &str_iter, st_z.ptr);
     _ = api.message_iter_close_container(iter, &str_iter);
 }
 
@@ -1299,15 +1297,11 @@ fn sendLinuxDesktopNotification(api: *const DBusApi, conn: *anyopaque, title: []
     ) orelse return;
     defer api.message_unref(call);
 
-    var t_z: [65]u8 = undefined;
-    const tn = @min(title.len, 64);
-    @memcpy(t_z[0..tn], title[0..tn]);
-    t_z[tn] = 0;
+    var t_z_buf: [65]u8 = undefined;
+    const t_z = root.copySanitizedUtf8Z(&t_z_buf, title);
 
-    var b_z: [257]u8 = undefined;
-    const bn = @min(body.len, 256);
-    @memcpy(b_z[0..bn], body[0..bn]);
-    b_z[bn] = 0;
+    var b_z_buf: [257]u8 = undefined;
+    const b_z = root.copySanitizedUtf8Z(&b_z_buf, body);
 
     var it: DBusIterBuf = .{};
     var acts: DBusIterBuf = .{};
@@ -1316,8 +1310,8 @@ fn sendLinuxDesktopNotification(api: *const DBusApi, conn: *anyopaque, title: []
     dbusAppendStr(api, &it, "EU5 RPC");
     dbusAppendU32(api, &it, 0);
     dbusAppendStr(api, &it, "eu5-rpc");
-    dbusAppendStr(api, &it, @ptrCast(&t_z));
-    dbusAppendStr(api, &it, @ptrCast(&b_z));
+    dbusAppendStr(api, &it, t_z.ptr);
+    dbusAppendStr(api, &it, b_z.ptr);
     _ = api.message_iter_open_container(&it, DBUS_TYPE_ARRAY, "s", &acts);
     _ = api.message_iter_close_container(&it, &acts);
     _ = api.message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &hints);
