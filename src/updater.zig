@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: ZPL-2.1
 // 100% Pure Zig Auto-Updater & Legacy Ruby -> Zig Migrator for EU5 RPC.
 // - Queries GitHub's latest release API (https://api.github.com/repos/buntatoes/eu5-rpc/releases/latest)
 //   using Zig's built-in std.http.Client (pure Zig TLS, zero external runtime dependencies).

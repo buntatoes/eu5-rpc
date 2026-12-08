@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: ZPL-2.1
 // Persistent, zero-hard-dependency System Tray icon for EU5 RPC:
 // - Windows: Native Win32 Shell_NotifyIconW + TaskbarCreated auto-recovery + popup menu + balloon notifications.
 // - Linux:   StatusNotifierItem (org.kde.StatusNotifierItem + com.canonical.dbusmenu + org.freedesktop.Notifications)

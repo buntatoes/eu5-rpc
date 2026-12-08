@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: ZPL-2.1
 // 100% Pure Zig Windows GUI Installer & Uninstaller for EU5 RPC (v4.1.0).
 // - Extracts embedded native eu5-rpc.exe, icons, LICENSE, and README.md to %LOCALAPPDATA%\EU5-RPC
 // - Cleans up legacy Ruby files (lib/, bin/) and Eu5RpcRuby uninstall entry on upgrade (preserving config.toml)

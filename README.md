@@ -3,14 +3,14 @@
 
   # EU5 Rich Presence for Discord
 
-  Show your **Europa Universalis V** country, current year, historical Age, campaign mode (Singleplayer / Multiplayer / Observer), game version, and live wars/disasters on your Discord profile automatically — including mid-game nation swaps, formables, and custom nations. Free, open-source, **100% pure Zig** native tool for **Windows (`.exe` installer)** and **Linux (Native & Proton)**, licensed under **GPL-3.0**.
+  Show your **Europa Universalis V** country, current year, historical Age, campaign mode (Singleplayer / Multiplayer / Observer), game version, and live wars/disasters on your Discord profile automatically — including mid-game nation swaps, formables, and custom nations. Free, open-source, **100% pure Zig** native tool for **Windows (`.exe` installer)** and **Linux (Native & Proton)**, licensed under **ZPL-2.1**.
 
   <p>
     <a href="https://github.com/buntatoes/eu5-rpc/releases/latest"><img src="https://img.shields.io/badge/release-v4.1.0-blue" alt="Latest Release" /></a>
     <a href="https://github.com/buntatoes/eu5-rpc/actions/workflows/ci.yml"><img src="https://github.com/buntatoes/eu5-rpc/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
     <a href="#building--packaging-from-source"><img src="assets/badge-zig.svg" alt="Language: Zig 0.17" /></a>
     <a href="#installation--setup"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Proton-blue" alt="Platform: Windows | Linux | Proton" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="License: GPL-3.0" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-ZPL--2.1-blue" alt="License: ZPL-2.1" /></a>
   </p>
 
 </div>
@@ -105,7 +105,7 @@ zig build package
 
 ## License & Disclaimer
 
-Source code is licensed under the **GNU General Public License v3.0 ([GPL-3.0](LICENSE))** (`SPDX-License-Identifier: GPL-3.0-only`) by **buntatoes / Buntato**.
+Source code is licensed under the **Zope Public License v2.1 ([ZPL-2.1](LICENSE))** (`SPDX-License-Identifier: ZPL-2.1`) by **buntatoes / Buntato**.
 
 **Name & Logo:** The **EU5 RPC** project name and custom application logo/icon artwork (`assets/icon.png`) are **Copyright (c) 2026 buntatoes. All rights reserved.**
 

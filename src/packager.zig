@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: ZPL-2.1
 // 100% Pure Zig release packager for EU5 RPC:
 // Writes a POSIX USTAR .tar.gz archive (preserving 0755 executable permissions on the Linux ELF binary)
 // using Zig's built-in std.compress.flate gzip compressor.

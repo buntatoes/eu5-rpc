@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: ZPL-2.1
 // Cross-platform, user-, distro-, desktop-, Proton-, and Windows-Unicode-agnostic
 // filesystem, Steam library, Proton/Wine prefix, and launcher utilities for EU5 RPC.
 const std = @import("std");

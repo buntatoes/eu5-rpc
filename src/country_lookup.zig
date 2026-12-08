@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: ZPL-2.1
 // Resolves EU5 country tags (e.g. "POR", "FRA", "BYZ") to official English country names.
 // Dynamically loads all ~2,350+ countries from the user's local EU5 installation's
 // localization files (country_names_l_english.yml + formable_countries_l_english.yml),

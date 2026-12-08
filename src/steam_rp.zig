@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: ZPL-2.1
 // Passively reads the local Steam client's live Rich Presence strings for Europa Universalis V
 // via steamclient64.dll (Windows) or steamclient.so (Linux).
 // Supports all 11 official EU5 languages:

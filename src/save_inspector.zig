@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: ZPL-2.1
 // Parses EU5 save metadata from continue_game.json and .eu5 save headers/filenames
 // without ever modifying saves or reading game memory. Full Unicode support on Windows & Linux.
 const std = @import("std");

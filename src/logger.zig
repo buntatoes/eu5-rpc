@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: ZPL-2.1
 const std = @import("std");
 const builtin = @import("builtin");
 const eu5_files = @import("eu5_files.zig");

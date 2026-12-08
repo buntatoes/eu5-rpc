@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: ZPL-2.1
 // Strictly read-only watcher for EU5's live log files (logs/debug.log, logs/game.log,
 // logs/multiplayer.log) and newest save header. Never modifies game files or reads memory.
 const std = @import("std");

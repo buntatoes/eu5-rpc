@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: ZPL-2.1
 // Lightweight zero-dependency TOML parser and serializer for eu5-rpc config.toml.
 const std = @import("std");
 

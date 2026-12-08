@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: ZPL-2.1
 const std = @import("std");
 const builtin = @import("builtin");
 const eu5 = @import("eu5_rpc");
@@ -405,7 +405,7 @@ pub fn main(init: std.process.Init) !void {
             return;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             _ = printf(
-                "Europa Universalis V Rich Presence for Discord (Zig Edition v%s, GPL-3.0)\n" ++
+                "Europa Universalis V Rich Presence for Discord (Zig Edition v%s, ZPL-2.1)\n" ++
                     "Usage: eu5-rpc [OPTIONS] [-- <game command>]\n\n" ++
                     "Options:\n" ++
                     "  --no-launch                    Skip launching EU5 via Steam on startup\n" ++
