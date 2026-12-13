@@ -15,6 +15,9 @@
 
 </div>
 
+> [!NOTE]
+> **Developer's Note:** AI was used throughout this project for coding/development.
+
 ## Preview
 
 <div align="center">
