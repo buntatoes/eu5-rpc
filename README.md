@@ -10,7 +10,7 @@
     <a href="https://github.com/buntatoes/eu5-rpc/actions/workflows/ci.yml"><img src="https://github.com/buntatoes/eu5-rpc/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
     <a href="#building--packaging-from-source"><img src="assets/badge-zig.svg" alt="Language: Zig 0.17" /></a>
     <a href="#installation--setup"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Proton-blue" alt="Platform: Windows | Linux | Proton" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-EPL--2.0-blue" alt="License: EPL-2.0" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-EPL--2.0-blueviolet" alt="License: EPL-2.0" /></a>
   </p>
 
 </div>
